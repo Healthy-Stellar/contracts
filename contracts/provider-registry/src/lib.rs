@@ -136,6 +136,8 @@ pub enum DataKey {
     ProviderHospital(Address, Address),
     /// Address of the doctor-registry contract consulted by `is_active_provider`.
     DoctorRegistry,
+    /// Per-authority trust flag used by `assert_admin_or_trusted`.
+    TrustedAuthority(Address),
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -388,13 +390,6 @@ impl ProviderRegistry {
         }
 
         Ok(results)
-    }
-
-    // ── Internal helpers ──────────────────────────────────────────────────────
-
-        env.events()
-            .publish((symbol_short!("react_pr"), provider), symbol_short!("ok"));
-        Ok(())
     }
 
     pub fn is_provider(env: Env, provider: Address) -> bool {

@@ -789,7 +789,7 @@ impl PriorAuthorizationContract {
             if env.ledger().timestamp() > valid_until {
                 req.status = AuthStatus::Expired;
                 save_auth_request(&env, &req);
-                return Err(Error::AuthorizationExpired);
+                return Ok(());
             }
         }
 
