@@ -271,3 +271,11 @@ pub fn update_reviewer_case_count(env: &Env, reviewer_id: &Address, delta: i32) 
 
     if delta > 0 {
         if reviewer.current_cases + delta as u32 > reviewer.max_cases {
+            return Err(crate::types::Error::ArithmeticOverflow);
+        }
+    }
+
+    reviewer.current_cases = (reviewer.current_cases as i32 + delta).max(0) as u32;
+    save_reviewer(env, reviewer_id, &reviewer);
+    Ok(())
+}

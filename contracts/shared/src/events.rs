@@ -51,7 +51,7 @@ pub const _NAMING_CONVENTION_DOC: &str = "";
 /// payload that still carries a raw patient address alongside clinical
 /// content, so the rule is enforced at the single choke point.
 
-use soroban_sdk::{symbol_short, Address, BytesN, Env, IntoVal, Symbol, Val, Vec};
+use soroban_sdk::{symbol_short, Address, BytesN, Env, FromVal, IntoVal, Symbol, Val, Vec};
 
 /// Emit a redacted clinical event.
 ///
@@ -86,10 +86,11 @@ pub fn emit_redacted(
 /// across contracts.  The result is a `BytesN<32>` suitable for use as the
 /// patient correlator in a redacted event payload.
 pub fn patient_pseudonym(env: &Env, contract_salt: &Symbol, patient: &Address) -> BytesN<32> {
-    let mut data = Vec::new(env);
+    let mut data: Vec<Val> = Vec::new(env);
     data.push_back(contract_salt.clone().into_val(env));
     data.push_back(patient.clone().into_val(env));
-    env.crypto().sha256(&soroban_sdk::Bytes::from_val(env, &data.into_val(env))).into()
+    let bytes = <soroban_sdk::Bytes as soroban_sdk::FromVal<soroban_sdk::Env, soroban_sdk::Val>>::from_val(env, &data.into_val(env));
+    env.crypto().sha256(&bytes).into()
 }
 
 /// Convenience alias for the common `symbol_short!` domain/action pair.
