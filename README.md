@@ -413,3 +413,6 @@ cargo test --test integration_tests
 
 <!-- handsoff-issue-1203 -->
 - #1203: [multisig-governance] Execution is only evaluated inside approve_multisig_action — 1-of-N proposals and proposals whose quorum is completed by an abstention can never exec
+
+<!-- handsoff-issue-1204 -->
+- #1204: [multisig-governance] Signers, Threshold, Ttl, QuorumMin and every proposal live in persistent storage with no TTL extension — the governance config will be archived
