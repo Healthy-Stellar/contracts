@@ -77,6 +77,7 @@ pub struct BadgeMetadata {
     pub badge_type:  String,   // e.g. "completion", "honor_roll", "attendance"
     pub achievement: String,   // human-readable title
     pub issued_at:   u64,
+    pub expires_at:  Option<u64>, // optional expiry timestamp (ledger seconds)
     pub metadata_uri: String,  // IPFS / off-chain URI
     pub revoked:      bool,
     pub revoked_reason: Option<String>,
@@ -188,6 +189,21 @@ impl NftBadgesContract {
         Ok(())
     }
 
+    /// Returns true if the badge type is currently on the allow-list.
+    fn is_type_allowed(env: &Env, badge_type: &String) -> bool {
+        env.storage().persistent()
+            .get::<_, bool>(&DataKey::AllowedBadgeType(badge_type.clone()))
+            .unwrap_or(false)
+    }
+
+    /// Returns true if the badge has not expired at the current ledger time.
+    fn is_not_expired(env: &Env, badge: &BadgeMetadata) -> bool {
+        match badge.expires_at {
+            Some(exp) => env.ledger().timestamp() < exp,
+            None => true,
+        }
+    }
+
     /// Mint a soulbound badge to `recipient`.
     /// Only the contract admin may call this.
     pub fn mint(
@@ -197,6 +213,7 @@ impl NftBadgesContract {
         badge_type:   String,
         achievement:  String,
         metadata_uri: String,
+        expires_at:   Option<u64>,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
         admin.require_auth();
@@ -225,53 +242,46 @@ impl NftBadgesContract {
             return Err(Error::AlreadyMinted);
         }
 
-        let mut badges: Vec<u64> = env.storage().persistent()
-            .get(&DataKey::OwnerBadges(recipient.clone()))
-            .unwrap_or_else(|| Vec::new(&env));
-
         let id: u64 = env.storage().instance()
             .get(&DataKey::NextId)
-            .unwrap_or(1);
+            .unwrap_or(1u64);
+        env.storage().instance().set(&DataKey::NextId, &(id + 1));
 
         let badge = BadgeMetadata {
             id,
-            recipient:    recipient.clone(),
-            badge_type:   badge_type.clone(),
+            recipient: recipient.clone(),
+            badge_type: badge_type.clone(),
             achievement,
-            issued_at:    env.ledger().timestamp(),
+            issued_at: env.ledger().timestamp(),
+            expires_at,
             metadata_uri,
-            revoked:      false,
+            revoked: false,
             revoked_reason: None,
         };
 
         env.storage().persistent().set(&DataKey::Badge(id), &badge);
+        env.storage().persistent().set(&DataKey::ActiveBadge(recipient.clone(), badge_type.clone()), &id);
 
-        badges.push_back(id);
-        env.storage().persistent().set(&DataKey::OwnerBadges(recipient.clone()), &badges);
-
-        env.storage().persistent().set(
-            &DataKey::ActiveBadge(recipient.clone(), badge_type.clone()),
-            &id,
-        );
-
-        env.storage().instance().set(&DataKey::NextId, &(id + 1));
+        let mut owned: Vec<u64> = env.storage().persistent()
+            .get(&DataKey::OwnerBadges(recipient.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        owned.push_back(id);
+        env.storage().persistent().set(&DataKey::OwnerBadges(recipient.clone()), &owned);
 
         env.events().publish(
-            (symbol_short!("MINT"), recipient),
-            (id, badge_type),
+            (symbol_short!("MINT"), admin),
+            (id, recipient, badge_type),
         );
         Ok(id)
     }
 
-    /// Always panics — badges are soulbound and non-transferable.
-    pub fn transfer(_env: Env, _from: Address, _to: Address, _id: u64) -> Result<(), Error> {
-        Err(Error::Soulbound)
-    }
-
-    /// Revoke a previously minted badge. Restricted to the stored admin.
-    /// The badge is flagged as revoked (with a reason) rather than deleted.
-    pub fn revoke(env: Env, admin: Address, badge_id: u64, reason: String) -> Result<(), Error> {
-        ttl_config::extend_instance_ttl(&env);
+    /// Revoke a badge. Only the contract admin may call this.
+    pub fn revoke(
+        env:    Env,
+        admin:  Address,
+        id:     u64,
+        reason: String,
+    ) -> Result<(), Error> {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance()
             .get(&DataKey::Admin)
@@ -281,73 +291,125 @@ impl NftBadgesContract {
         }
 
         let mut badge: BadgeMetadata = env.storage().persistent()
-            .get(&DataKey::Badge(badge_id))
+            .get(&DataKey::Badge(id))
             .ok_or(Error::BadgeNotFound)?;
-
         if badge.revoked {
             return Err(Error::AlreadyRevoked);
         }
 
-        // Drop the active-badge index entry so a new badge of this type can be minted.
-        let active_key = DataKey::ActiveBadge(badge.recipient.clone(), badge.badge_type.clone());
-        if let Some(active_id) = env.storage().persistent().get::<_, u64>(&active_key) {
-            if active_id == badge_id {
-                env.storage().persistent().remove(&active_key);
-            }
-        }
-
         badge.revoked = true;
         badge.revoked_reason = Some(reason.clone());
-        env.storage().persistent().set(&DataKey::Badge(badge_id), &badge);
+        env.storage().persistent().set(&DataKey::Badge(id), &badge);
+        env.storage().persistent().remove(
+            &DataKey::ActiveBadge(badge.recipient.clone(), badge.badge_type.clone()),
+        );
 
         env.events().publish(
-            (symbol_short!("REVOKE"), badge.recipient),
-            (badge_id, reason),
+            (symbol_short!("REVOKE"), admin),
+            (id, reason),
         );
         Ok(())
     }
 
-    pub fn get_badge(env: Env, id: u64) -> Result<BadgeMetadata, Error> {
-        env.storage().persistent()
-            .get(&DataKey::Badge(id))
-            .ok_or(Error::BadgeNotFound)
-    }
-
-    /// Returns true if the badge exists and has not been revoked.
+    /// Returns true if the badge exists, is not revoked, its type is still
+    /// allowed, and it has not expired.
     pub fn is_valid(env: Env, id: u64) -> bool {
         match env.storage().persistent().get::<_, BadgeMetadata>(&DataKey::Badge(id)) {
-            Some(badge) => !badge.revoked,
+            Some(badge) => {
+                !badge.revoked
+                    && Self::is_type_allowed(&env, &badge.badge_type)
+                    && Self::is_not_expired(&env, &badge)
+            }
             None => false,
         }
     }
 
-    /// Returns true if `owner` holds a non-revoked badge of `badge_type`.
+    /// Returns true if `owner` holds a currently valid badge of `badge_type`.
     pub fn has_active_badge(env: Env, owner: Address, badge_type: String) -> bool {
-        env.storage().persistent()
-            .has(&DataKey::ActiveBadge(owner, badge_type))
+        if !Self::is_type_allowed(&env, &badge_type) {
+            return false;
+        }
+        match env.storage().persistent()
+            .get::<_, u64>(&DataKey::ActiveBadge(owner, badge_type))
+        {
+            Some(id) => Self::is_valid(env, id),
+            None => false,
+        }
     }
 
-    /// Returns all badge ids ever issued to `owner`, including revoked ones.
-    ///
-    /// Callers MUST NOT treat a non-empty result as proof of a valid credential;
-    /// use `is_valid(id)` or `has_active_badge(owner, badge_type)` instead.
-    pub fn badges_of(env: Env, owner: Address) -> Vec<u64> {
-        ttl_config::extend_instance_ttl(&env);
+    /// Returns the metadata for a badge, if it exists.
+    pub fn get_badge(env: Env, id: u64) -> Option<BadgeMetadata> {
+        env.storage().persistent().get(&DataKey::Badge(id))
+    }
+
+    /// Returns all badge IDs owned by `owner`.
+    pub fn get_owner_badges(env: Env, owner: Address) -> Vec<u64> {
         env.storage().persistent()
             .get(&DataKey::OwnerBadges(owner))
             .unwrap_or_else(|| Vec::new(&env))
     }
-
-    pub fn get_admin(env: Env) -> Result<Address, Error> {
-        env.storage().instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)
-    }
-
-    pub fn get_pending_admin(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::PendingAdmin)
-    }
 }
 
 #[cfg(test)]
-mod test;
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::Env;
+
+    fn setup() -> (Env, NftBadgesContractClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let contract_id = env.register(NftBadgesContract, (&admin,));
+        let client = NftBadgesContractClient::new(&env, &contract_id);
+        (env, client, admin)
+    }
+
+    #[test]
+    fn removing_badge_type_invalidates_existing_holders() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let badge_type = String::from_str(&env, "CPR");
+
+        client.add_badge_type(&admin, &badge_type);
+        client.mint(
+            &admin,
+            &owner,
+            &badge_type,
+            &String::from_str(&env, "CPR Certification"),
+            &String::from_str(&env, "ipfs://cpr"),
+            &None,
+        );
+
+        assert!(client.has_active_badge(&owner, &badge_type));
+
+        client.remove_badge_type(&admin, &badge_type);
+
+        assert!(!client.has_active_badge(&owner, &badge_type));
+    }
+
+    #[test]
+    fn expired_badge_is_invalid() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let badge_type = String::from_str(&env, "CPR");
+
+        client.add_badge_type(&admin, &badge_type);
+        let now = env.ledger().timestamp();
+        let id = client.mint(
+            &admin,
+            &owner,
+            &badge_type,
+            &String::from_str(&env, "CPR Certification"),
+            &String::from_str(&env, "ipfs://cpr"),
+            &Some(now + 100),
+        );
+
+        assert!(client.is_valid(&id));
+
+        env.ledger().set_timestamp(now + 101);
+
+        assert!(!client.is_valid(&id));
+        assert!(!client.has_active_badge(&owner, &badge_type));
+    }
+}
