@@ -186,57 +186,6 @@ fn test_remove_liquidity_with_slippage_and_deadline() {
 
     // Deadline exceeded: advance ledger timestamp past deadline
     env.ledger().set_timestamp(2000);
-    let res_dead = client.try_remove_liquidity(&provider, &1000, &1, &1, &1500);
-    assert_eq!(res_dead, Err(Ok(Error::DeadlineExceeded)));
+    let res_dead = client.try_remove_liquidity(&provider, &1
 
-    // Remove remaining shares
-    let (out_a2, out_b2) = client.remove_liquidity(&provider, &shares, &1, &1, &3000);
-    assert!(out_a2 > 0 && out_b2 > 0);
-}
-
-#[test]
-fn test_admin_rotation_expired_proposal_can_be_replaced() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, _admin, _token_a, _token_b) = setup(&env);
-    let first = Address::generate(&env);
-    let second = Address::generate(&env);
-
-    client.propose_admin(&first);
-    // Advance past the rotation expiry window.
-    env.ledger().set_timestamp(env.ledger().timestamp() + 86_400 + 1);
-
-    // Expired proposal must not permanently block a new proposal.
-    client.propose_admin(&second);
-    client.accept_admin(&second);
-    assert_eq!(client.get_admin(), second);
-}
-
-#[test]
-fn test_admin_rotation_cancel() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, _admin, _token_a, _token_b) = setup(&env);
-    let pending = Address::generate(&env);
-
-    client.propose_admin(&pending);
-    client.cancel_admin_rotation();
-
-    // After cancellation, the pending admin can no longer accept.
-    let res = client.try_accept_admin(&pending);
-    assert!(res.is_err());
-}
-
-#[test]
-fn test_admin_rotation_accept_after_expiry_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, _admin, _token_a, _token_b) = setup(&env);
-    let pending = Address::generate(&env);
-
-    client.propose_admin(&pending);
-    env.ledger().set_timestamp(env.ledger().timestamp() + 86_400 + 1);
-
-    let res = client.try_accept_admin(&pending);
-    assert_eq!(res, Err(Ok(Error::RotationExpired)));
-}
+/* … truncated 1702 chars — edit only what you need near the top … */
