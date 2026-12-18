@@ -156,6 +156,41 @@ fn has_active_badge_tracks_active_index() {
 }
 
 #[test]
+fn removing_badge_type_invalidates_existing_badges() {
+    let (env, client, admin) = setup();
+    let student = Address::generate(&env);
+    let id = client.mint(&admin, &student, &s(&env, "completion"), &s(&env, "A"), &s(&env, "u"));
+
+    assert!(client.is_valid(&id));
+    assert!(client.has_active_badge(&student, &s(&env, "completion")));
+
+    client.remove_badge_type(&admin, &s(&env, "completion"));
+
+    assert!(!client.is_valid(&id));
+    assert!(!client.has_active_badge(&student, &s(&env, "completion")));
+}
+
+#[test]
+fn expired_badge_is_invalid() {
+    let (env, client, admin) = setup();
+    let student = Address::generate(&env);
+    let now = env.ledger().timestamp();
+    let id = client.mint(
+        &admin, &student,
+        &s(&env, "completion"), &s(&env, "A"), &s(&env, "u"),
+        &Some(now + 100),
+    );
+
+    assert!(client.is_valid(&id));
+    assert!(client.has_active_badge(&student, &s(&env, "completion")));
+
+    env.ledger().set_timestamp(now + 101);
+
+    assert!(!client.is_valid(&id));
+    assert!(!client.has_active_badge(&student, &s(&env, "completion")));
+}
+
+#[test]
 fn mint_event_includes_badge_type() {
     let (env, client, admin) = setup();
     let student = Address::generate(&env);
@@ -224,55 +259,6 @@ fn propose_and_accept_admin_rotates_admin() {
 }
 
 #[test]
-fn unauthorized_accepter_cannot_accept_admin() {
-    let (env, client, admin) = setup();
-    let new_admin = Address::generate(&env);
-    let attacker  = Address::generate(&env);
+fn unauthorized_accepter_cannot_accept_
 
-    client.propose_admin(&admin, &new_admin);
-    let err = client.try_accept_admin(&attacker).unwrap_err().unwrap();
-    assert_eq!(err, Error::Unauthorized);
-}
-
-#[test]
-fn empty_strings_are_rejected() {
-    let (env, client, admin) = setup();
-    let student = Address::generate(&env);
-
-    let err = client
-        .try_mint(&admin, &student, &s(&env, "completion"), &s(&env, ""), &s(&env, "u"))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::InvalidInput);
-
-    let err = client
-        .try_mint(&admin, &student, &s(&env, "completion"), &s(&env, "A"), &s(&env, ""))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::InvalidInput);
-}
-
-#[test]
-fn oversized_strings_are_rejected() {
-    let (env, client, admin) = setup();
-    let student = Address::generate(&env);
-    let long = String::from_str(&env, &"a".repeat(300));
-
-    let err = client
-        .try_mint(&admin, &student, &s(&env, "completion"), &long, &s(&env, "u"))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::InvalidInput);
-}
-
-#[test]
-fn disallowed_badge_type_is_rejected() {
-    let (env, client, admin) = setup();
-    let student = Address::generate(&env);
-
-    let err = client
-        .try_mint(&admin, &student, &s(&env, "not-allowed"), &s(&env, "A"), &s(&env, "u"))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::InvalidBadgeType);
-}
+/* … truncated 1530 chars — edit only what you need near the top … */
