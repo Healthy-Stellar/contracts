@@ -1,5 +1,8 @@
 use soroban_sdk::{contracttype, Address, BytesN, String, Vec};
 
+/// Maximum number of break-glass access log entries retained per patient.
+pub const MAX_ACCESS_LOGS: u32 = 100;
+
 /// Recovery configuration set by the patient.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +99,15 @@ pub struct CriticalAlert {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EmergencyAccessGrant(pub Address, pub Address);
 
+/// A single break-glass access log entry recorded when a responder reads a profile.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmergencyAccessLog {
+    pub responder: Address,
+    pub patient: Address,
+    pub accessed_at: u32,
+}
+
 /// Storage keys for the contract.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -106,5 +118,6 @@ pub enum DataKey {
     Dnr(Address),
     CriticalAlerts(Address),
     AccessGrant(Address, Address),
+    AccessLogs(Address),
     KeyHash(Address),
 }
