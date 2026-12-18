@@ -413,3 +413,6 @@ cargo test --test integration_tests
 
 <!-- handsoff-issue-1192 -->
 - #1192: [upgrade-governance] execute_upgrade uses an undeclared `caller` — crate doesn't compile, and 38 tests target removed functions (get_proposal, propose_signer_change)
+
+<!-- handsoff-issue-1194 -->
+- #1194: [immunization-registry] Test suite doesn't compile — the ProviderRegistry mock defines is_provider twice in one impl (merge leftover), and one copy reads the wrong storage
