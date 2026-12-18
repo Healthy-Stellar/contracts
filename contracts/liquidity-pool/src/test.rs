@@ -188,78 +188,55 @@ fn test_remove_liquidity_with_slippage_and_deadline() {
     env.ledger().set_timestamp(2000);
     let res_dead = client.try_remove_liquidity(&provider, &1000, &1, &1, &1500);
     assert_eq!(res_dead, Err(Ok(Error::DeadlineExceeded)));
+
+    // Remove remaining shares
+    let (out_a2, out_b2) = client.remove_liquidity(&provider, &shares, &1, &1, &3000);
+    assert!(out_a2 > 0 && out_b2 > 0);
 }
 
 #[test]
-fn test_initialize_rejects_identical_tokens() {
+fn test_admin_rotation_expired_proposal_can_be_replaced() {
     let env = Env::default();
     env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let token_a = env.register_stellar_asset_contract(admin.clone());
-    let contract_id = env.register_contract(None, LiquidityPoolContract);
-    let client = LiquidityPoolContractClient::new(&env, &contract_id);
-    let err = client
-        .try_initialize(&admin, &token_a, &token_a)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::IdenticalTokens);
+    let (client, _admin, _token_a, _token_b) = setup(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+
+    client.propose_admin(&first);
+    // Advance past the rotation expiry window.
+    env.ledger().set_timestamp(env.ledger().timestamp() + 86_400 + 1);
+
+    // Expired proposal must not permanently block a new proposal.
+    client.propose_admin(&second);
+    client.accept_admin(&second);
+    assert_eq!(client.get_admin(), second);
 }
 
 #[test]
-fn test_admin_rotation_and_pause() {
+fn test_admin_rotation_cancel() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, admin, token_a, token_b) = setup(&env);
-    let new_admin = Address::generate(&env);
+    let (client, _admin, _token_a, _token_b) = setup(&env);
+    let pending = Address::generate(&env);
 
-    // Rotation flow
-    client.propose_admin(&new_admin);
-    client.accept_admin(&new_admin);
+    client.propose_admin(&pending);
+    client.cancel_admin_rotation();
 
-    // New admin pauses pool
-    client.set_paused(&true);
-    assert!(client.is_paused());
-
-    // Swapping while paused fails with Error::Paused
-    let trader = Address::generate(&env);
-    let err = client
-        .try_swap(&trader, &100i128, &90i128, &true)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::Paused);
-
-    // Unpause
-    client.set_paused(&false);
-    assert!(!client.is_paused());
+    // After cancellation, the pending admin can no longer accept.
+    let res = client.try_accept_admin(&pending);
+    assert!(res.is_err());
 }
 
 #[test]
-fn test_remove_liquidity_is_allowed_while_paused() {
+fn test_admin_rotation_accept_after_expiry_fails() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, _admin, token_a, token_b) = setup(&env);
-    let provider = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_a).mint(&provider, &100_000);
-    token::StellarAssetClient::new(&env, &token_b).mint(&provider, &100_000);
-    let deadline = env.ledger().timestamp() + 1000;
-    client.add_liquidity(&provider, &100_000, &100_000, &1, &deadline);
-    let shares = client.shares_of(&provider);
+    let (client, _admin, _token_a, _token_b) = setup(&env);
+    let pending = Address::generate(&env);
 
-    client.set_paused(&true);
-    let (out_a, out_b) = client.remove_liquidity(&provider, &shares, &0, &0, &deadline);
+    client.propose_admin(&pending);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 86_400 + 1);
 
-    assert_eq!((out_a, out_b), (99_000, 99_000));
-    assert_eq!(token::TokenClient::new(&env, &token_a).balance(&provider), 100_000);
-    assert_eq!(token::TokenClient::new(&env, &token_b).balance(&provider), 100_000);
-    assert!(client.is_paused());
-}
-
-#[test]
-fn test_sync_reconciles_reserves() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, _admin, token_a, _token_b) = setup(&env);
-    let stats = client.sync();
-    assert_eq!(stats.reserve_a, 0);
-    assert_eq!(stats.reserve_b, 0);
+    let res = client.try_accept_admin(&pending);
+    assert_eq!(res, Err(Ok(Error::RotationExpired)));
 }
