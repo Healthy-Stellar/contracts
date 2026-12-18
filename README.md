@@ -410,3 +410,9 @@ cargo test --test integration_tests
 
 <!-- handsoff-issue-1093 -->
 - #1093: [workspace] Cleanup writes and alert events placed right before `return Err(...)` are rolled back, in 6 more places (same bug class as #925 / #947 / #982)
+
+<!-- handsoff-issue-1203 -->
+- #1203: [multisig-governance] Execution is only evaluated inside approve_multisig_action — 1-of-N proposals and proposals whose quorum is completed by an abstention can never exec
+
+<!-- handsoff-issue-1204 -->
+- #1204: [multisig-governance] Signers, Threshold, Ttl, QuorumMin and every proposal live in persistent storage with no TTL extension — the governance config will be archived
