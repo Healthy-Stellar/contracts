@@ -27,7 +27,7 @@
 //! control to clinical recommendations. Query access restricted to authorized providers and clinicians.
 //!
 //! **Audit Controls:** Guideline registrations and updates emit events with the evidence level and
-//! acting admin for traceability. Reminder creation emits an event naming patient and provider.
+//! acting admin for traceability. Reminder creation emits an event naming a salted patient pseudonym and provider.
 //!
 //! **Data Retention Policy:** Guideline metadata stored for clinical reference. Reminders retained
 //! with creation timestamps.
@@ -232,9 +232,14 @@ impl ClinicalGuidelineContract {
             .persistent()
             .set(&counter_key, &(reminder_id + 1));
 
+        let patient_pseudonym = shared::events::patient_pseudonym(
+            &env,
+            &symbol_short!("guideline"),
+            &patient_id,
+        );
         env.events().publish(
-            (symbol_short!("create_rem"), reminder_id),
-            (patient_id, provider_id),
+            (symbol_short!("rem_new"), reminder_id),
+            (patient_pseudonym, provider_id),
         );
 
         Ok(reminder_id)
@@ -272,4 +277,5 @@ impl ClinicalGuidelineContract {
     }
 }
 
+#[cfg(test)]
 mod test;
