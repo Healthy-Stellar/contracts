@@ -48,6 +48,8 @@ pub struct AllergyInteraction {
 pub trait AllergyManagementInterface {
     /// Matches `allergy-management`'s real interface: the caller must pass its
     /// own address as `requester` and authorize as that address (#952).
+    /// The 4-argument signature (patient, requester, drug name) is the one
+    /// `allergy-management` exposes and the one `do_issue_prescription` calls.
     fn check_drug_allergy_interaction(
         env: Env,
         patient_id: Address,
@@ -2086,7 +2088,8 @@ fn do_issue_prescription(
         let allergy_client = AllergyManagementClient::new(env, &allergy_addr);
         // The prescription contract authorizes as itself: `allergy-management`
         // requires `requester.require_auth()` and the address must hold a read
-        // grant for the patient (#952).
+        // grant for the patient (#952). The call site passes all four
+        // arguments (patient, requester, drug name) to match the trait above.
         let requester = env.current_contract_address();
         let interactions = match allergy_client.try_check_drug_allergy_interaction(
             &patient_id,

@@ -74,6 +74,41 @@ list_contract_files() {
   fi
 }
 
+# Extract `pub fn` names inside #[contractimpl] blocks, preserving duplicates,
+# so we can detect a single impl block declaring the same function twice
+# (issue #1216: bad merges duplicating contract entry points).
+extract_duplicates() {
+  local ref="$1"
+  local file
+  while IFS= read -r file; do
+    local content
+    if [ -z "$ref" ]; then
+      content="$(cat "$file")"
+    else
+      content="$(git show "${ref}:${file}" 2>/dev/null || true)"
+    fi
+    [ -z "$content" ] && continue
+    printf '%s\n' "$content" | awk -v f="$file" '
+      /#\[contractimpl\]/ { in_impl = 1; block++ }
+      in_impl && /pub[[:space:]]+fn[[:space:]]+/ {
+        line = $0
+        sub(/.*pub[[:space:]]+fn[[:space:]]+/, "", line)
+        sub(/[^A-Za-z0-9_].*/, "", line)
+        if (line != "") print f "::" block "::" line
+      }
+      in_impl && /^}/ { in_impl = 0 }
+    '
+  done < <(list_contract_files "$ref")
+}
+
+DUPLICATES="$(extract_duplicates "$HEAD_REF" | sort | uniq -d | sed '/^$/d')"
+
+if [ -n "$DUPLICATES" ]; then
+  echo "error: duplicate public contract functions declared in the same #[contractimpl] block:" >&2
+  printf '%s\n' "$DUPLICATES" | sed 's/^/  - /' >&2
+  exit 1
+fi
+
 BASE_SURFACE="$(extract_surface "$BASE_REF" | sort -u)"
 HEAD_SURFACE="$(extract_surface "$HEAD_REF" | sort -u)"
 
