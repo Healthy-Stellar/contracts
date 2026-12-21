@@ -56,7 +56,7 @@ fn register_guideline(
 ) -> (String, BytesN<32>, Symbol) {
     let guideline_id = String::from_str(env, "G123");
     let criteria_hash = BytesN::from_array(env, &[0u8; 32]);
-    let evidence_level = Symbol::new(env, "Level_A");
+    let evidence_level = Symbol::new(env, "A");
     client.register_clinical_guideline(
         admin,
         &guideline_id,

@@ -37,9 +37,12 @@
 //! (e.g., A, B, C).
 
 use soroban_sdk::{
-    Address, BytesN, Env, String, Symbol, contract, contracterror, contractimpl, contracttype,
-    symbol_short,
+    Address, BytesN, Env, String, Symbol, Vec, contract, contracterror, contractimpl,
+    contracttype, symbol_short,
 };
+
+/// Upper bound on the number of versions returned by one `get_guideline_history` page.
+const MAX_HISTORY_PAGE_SIZE: u32 = 50;
 
 // --- Custom Error Types ---
 #[contracterror]
@@ -67,7 +70,12 @@ pub struct GuidelineMetadata {
     pub condition: String,
     pub criteria_hash: BytesN<32>,
     pub recommendation_hash: BytesN<32>,
+    /// One of `A`, `B`, `C`, `D` or `expert`.
     pub evidence_level: Symbol,
+    /// 1 on registration, incremented by one on every update.
+    pub version: u32,
+    /// Ledger timestamp at which this version was registered or updated.
+    pub effective_from: u64,
 }
 
 // --- Data key enum ---
@@ -75,7 +83,8 @@ pub struct GuidelineMetadata {
 pub enum DataKey {
     Admin,
     ProviderRegistry,
-    Guideline(String),
+    Guideline(String),              // guideline_id -> current GuidelineMetadata
+    GuidelineVersion(String, u32),  // (guideline_id, version) -> GuidelineMetadata
     ReminderCounter(Address),       // patient_id -> u64 (next reminder_id)
     Reminder(Address, u64),         // (patient_id, reminder_id) -> Reminder
 }
@@ -131,29 +140,40 @@ impl ClinicalGuidelineContract {
             return Err(Error::NotAuthorized);
         }
 
+        if !Self::is_allowed_evidence_level(&evidence_level) {
+            return Err(Error::InvalidInput);
+        }
+
         // Reject silent overwrite — existing guideline_id must not already exist
-        let key = DataKey::Guideline(guideline_id.clone());
-        if env.storage().persistent().has(&key) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Guideline(guideline_id.clone()))
+        {
             return Err(Error::InvalidInput);
         }
 
         let metadata = GuidelineMetadata {
             condition: condition.clone(),
-            criteria_hash,
-            recommendation_hash,
+            criteria_hash: criteria_hash.clone(),
+            recommendation_hash: recommendation_hash.clone(),
             evidence_level,
+            version: 1,
+            effective_from: env.ledger().timestamp(),
         };
 
-        env.storage().persistent().set(&key, &metadata);
+        Self::store_guideline_version(&env, &guideline_id, &metadata);
 
         env.events().publish(
             (symbol_short!("reg_guide"), guideline_id),
-            (condition, admin),
+            (1u32, criteria_hash, recommendation_hash, condition, admin),
         );
 
         Ok(())
     }
 
+    /// Register a new version of an existing guideline. Prior versions remain
+    /// readable via `get_guideline_version` and `get_guideline_history`.
     pub fn update_clinical_guideline(
         env: Env,
         admin: Address,
@@ -175,26 +195,89 @@ impl ClinicalGuidelineContract {
             return Err(Error::NotAuthorized);
         }
 
-        let key = DataKey::Guideline(guideline_id.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::GuidelineNotFound);
+        let current = Self::get_guideline(env.clone(), guideline_id.clone())?;
+
+        if !Self::is_allowed_evidence_level(&evidence_level) {
+            return Err(Error::InvalidInput);
         }
+
+        let version = current
+            .version
+            .checked_add(1)
+            .ok_or(Error::InvalidInput)?;
 
         let metadata = GuidelineMetadata {
             condition: condition.clone(),
-            criteria_hash,
-            recommendation_hash,
+            criteria_hash: criteria_hash.clone(),
+            recommendation_hash: recommendation_hash.clone(),
             evidence_level,
+            version,
+            effective_from: env.ledger().timestamp(),
         };
 
-        env.storage().persistent().set(&key, &metadata);
+        Self::store_guideline_version(&env, &guideline_id, &metadata);
 
         env.events().publish(
             (symbol_short!("upd_guide"), guideline_id),
-            (condition, admin),
+            (version, criteria_hash, recommendation_hash, condition, admin),
         );
 
         Ok(())
+    }
+
+    /// Return the current (latest) version of a guideline.
+    pub fn get_guideline(env: Env, guideline_id: String) -> Result<GuidelineMetadata, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Guideline(guideline_id))
+            .ok_or(Error::GuidelineNotFound)
+    }
+
+    /// Return a specific version of a guideline (versions start at 1).
+    pub fn get_guideline_version(
+        env: Env,
+        guideline_id: String,
+        version: u32,
+    ) -> Result<GuidelineMetadata, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::GuidelineVersion(guideline_id, version))
+            .ok_or(Error::GuidelineNotFound)
+    }
+
+    /// Return one page of a guideline's version history, oldest first.
+    ///
+    /// `page` is zero-based and `page_size` must be in `1..=MAX_HISTORY_PAGE_SIZE`.
+    /// A page past the last version returns an empty list.
+    pub fn get_guideline_history(
+        env: Env,
+        guideline_id: String,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<GuidelineMetadata>, Error> {
+        if page_size == 0 || page_size > MAX_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidInput);
+        }
+
+        let current = Self::get_guideline(env.clone(), guideline_id.clone())?;
+
+        let start = u64::from(page) * u64::from(page_size);
+        let end = core::cmp::min(
+            start + u64::from(page_size),
+            u64::from(current.version),
+        );
+
+        let mut history = Vec::new(&env);
+        let mut version = start + 1;
+        while version <= end {
+            history.push_back(Self::get_guideline_version(
+                env.clone(),
+                guideline_id.clone(),
+                version as u32,
+            )?);
+            version += 1;
+        }
+        Ok(history)
     }
 
     pub fn create_reminder(
@@ -257,6 +340,27 @@ impl ClinicalGuidelineContract {
             .persistent()
             .get(&DataKey::Reminder(patient_id, reminder_id))
             .ok_or(Error::GuidelineNotFound)
+    }
+
+    /// Persist a guideline version and point the current-version pointer at it.
+    fn store_guideline_version(env: &Env, guideline_id: &String, metadata: &GuidelineMetadata) {
+        let current_key = DataKey::Guideline(guideline_id.clone());
+        let version_key = DataKey::GuidelineVersion(guideline_id.clone(), metadata.version);
+        env.storage().persistent().set(&current_key, metadata);
+        env.storage().persistent().set(&version_key, metadata);
+        ttl_config::extend_critical_ttl(env, &current_key);
+        ttl_config::extend_critical_ttl(env, &version_key);
+    }
+
+    fn is_allowed_evidence_level(evidence_level: &Symbol) -> bool {
+        [
+            symbol_short!("A"),
+            symbol_short!("B"),
+            symbol_short!("C"),
+            symbol_short!("D"),
+            symbol_short!("expert"),
+        ]
+        .contains(evidence_level)
     }
 
     fn is_provider_registered(env: &Env, provider: &Address) -> bool {
