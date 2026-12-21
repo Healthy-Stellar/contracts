@@ -125,7 +125,7 @@ pub enum DataKey {
     /// Nullifier: proof hash → NullifierRecord (schema version + expiry timestamp).
     Nullifier(BytesN<32>),
     /// Cached subject eligibility after a successful proof.
-    /// Value is a (bool, u64) tuple: (eligible, expires_at_timestamp)
+    /// Value is a (bool, u64, u32) tuple: (eligible, expires_at_timestamp, schema_version)
     Eligibility(Address),
     /// Configurable TTL (in seconds) for nullifier entries.
     NullifierTtlSeconds,
@@ -239,6 +239,11 @@ impl ZkEligibility {
 
     /// Deprecate a verifier key so no new proofs can be verified against it.
     /// Admin only. Existing nullifiers are unaffected.
+    ///
+    /// Eligibility cached under this schema stops counting immediately unless
+    /// the schema is migrated (see `is_eligible`). No subject count is emitted:
+    /// the contract keeps no subject index, so consumers must re-check
+    /// `is_eligible` rather than rely on the event.
     pub fn deprecate_verifier_key(
         env: Env,
         admin: Address,
@@ -460,9 +465,10 @@ impl ZkEligibility {
                 .timestamp()
                 .saturating_add(Self::nullifier_ttl(&env) as u64),
         );
-        env.storage()
-            .persistent()
-            .set(&DataKey::Eligibility(subject.clone()), &(true, eligibility_expires_at));
+        env.storage().persistent().set(
+            &DataKey::Eligibility(subject.clone()),
+            &(true, eligibility_expires_at, bundle.schema_version),
+        );
 
         env.events().publish(
             (symbol_short!("zk_ok"), subject, bundle.schema_version),
@@ -515,17 +521,21 @@ impl ZkEligibility {
     }
 
     /// Check whether a subject has a cached successful eligibility proof.
-    /// Returns false if the cached entry has expired.
+    /// Returns false if the cached entry has expired, or if the schema that
+    /// granted it is deprecated without migration (e.g. a compromised key).
     pub fn is_eligible(env: Env, subject: Address) -> bool {
-        let cache_entry: Option<(bool, u64)> = env
+        let cache_entry: Option<(bool, u64, u32)> = env
             .storage()
             .persistent()
             .get(&DataKey::Eligibility(subject));
 
         match cache_entry {
-            Some((eligible, expires_at)) => {
+            Some((eligible, expires_at, schema_version)) => {
                 // Check if cache has expired
                 if env.ledger().timestamp() >= expires_at {
+                    return false;
+                }
+                if !Self::schema_usable(&env, schema_version) {
                     return false;
                 }
                 eligible
@@ -534,7 +544,56 @@ impl ZkEligibility {
         }
     }
 
+    /// Revoke a subject's cached eligibility. Admin only.
+    /// `reason_code` is emitted in the event for audit and is not stored.
+    pub fn revoke_eligibility(
+        env: Env,
+        admin: Address,
+        subject: Address,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        Self::assert_initialized(&env)?;
+        Self::assert_admin(&env, &admin)?;
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Eligibility(subject.clone()));
+        env.events()
+            .publish((symbol_short!("elig_rev"), subject), reason_code);
+        Ok(())
+    }
+
+    /// Clear the caller's own cached eligibility. The subject must sign.
+    pub fn clear_eligibility(env: Env, subject: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        Self::assert_initialized(&env)?;
+        subject.require_auth();
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Eligibility(subject.clone()));
+        env.events()
+            .publish((symbol_short!("elig_clr"), subject), symbol_short!("ok"));
+        Ok(())
+    }
+
     // ── internal helpers ──────────────────────────────────────────────────────
+
+    /// Returns `true` when a schema's verifier key may still back cached state:
+    /// the key is active, or it was migrated to a new version. Deprecated
+    /// schemas deprecated WITHOUT migration are not usable, so the nullifiers
+    /// and eligibility entries recorded under them are void.
+    fn schema_usable(env: &Env, schema_version: u32) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey, VerifierKeyEntry>(&DataKey::VerifierKey(schema_version))
+        {
+            Some(entry) => entry.active || entry.migrated_to > 0,
+            None => false,
+        }
+    }
 
     /// Returns `true` when the nullifier for `proof_hash` is active:
     /// - The record exists and has not yet reached its `expires_at` timestamp.
@@ -556,14 +615,7 @@ impl ZkEligibility {
             return false;
         }
 
-        match env
-            .storage()
-            .persistent()
-            .get::<DataKey, VerifierKeyEntry>(&DataKey::VerifierKey(record.schema_version))
-        {
-            Some(entry) => entry.active || entry.migrated_to > 0,
-            None => false,
-        }
+        Self::schema_usable(env, record.schema_version)
     }
 
     fn nullifier_ttl(env: &Env) -> u32 {
@@ -666,9 +718,10 @@ impl ZkEligibility {
                 .timestamp()
                 .saturating_add(Self::nullifier_ttl(&env) as u64),
         );
-        env.storage()
-            .persistent()
-            .set(&DataKey::Eligibility(subject.clone()), &(true, eligibility_expires_at));
+        env.storage().persistent().set(
+            &DataKey::Eligibility(subject.clone()),
+            &(true, eligibility_expires_at, bundle.schema_version),
+        );
 
         env.events().publish(
             (symbol_short!("zk_ok"), subject.clone(), bundle.schema_version),
