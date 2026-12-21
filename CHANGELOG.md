@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### care-plan — encrypted clinical content after creation (#1239)
+
+#### Changed
+- **BREAKING:** Schema version bumped to `2` (`SCHEMA_VERSION`, exposed via `get_schema_version`).
+  Clinical free text is no longer stored as plaintext `String`s in ledger state; it is stored as
+  `EncryptedEnvelopeRef` and validated with `validate_encrypted_ref`. Malformed refs are rejected
+  with `InvalidEncryptedRef`.
+  - `CareGoal`: `description`, `target_value`, `outcome_notes` → `EncryptedEnvelopeRef` (`Option` where optional).
+  - `ProgressEntry`: `current_value`, `progress_note` → `EncryptedEnvelopeRef`.
+  - `Intervention`: `description`, `frequency` → `EncryptedEnvelopeRef`.
+  - `Barrier`: `description`, `resolution` → `EncryptedEnvelopeRef` (`resolution` optional).
+  - `CareReview`: `plan_modifications` → `Vec<EncryptedEnvelopeRef>`.
+  - `CareTeamMember`: `responsibilities` → `Vec<EncryptedEnvelopeRef>`.
+- Affected entry points: `add_care_goal`, `add_intervention`, `record_goal_progress`,
+  `mark_goal_achieved`, `add_barrier`, `resolve_barrier`, `conduct_care_plan_review`,
+  `assign_care_team_member`.
+- Coded fields (`intervention_type`, `barrier_type`, `priority`, `plan_type`, `role`) remain in the clear.
+
+#### Migration
+- v1 plan state holding plaintext strings cannot be read by v2 types. Re-encrypt and re-create
+  affected goals, interventions, barriers and team assignments under v2 before cutover, or
+  deploy a fresh contract instance. No in-place migration entry point is provided.
+
 ### workspace — `initialize` replaced by `__constructor` (#949)
 
 #### Changed

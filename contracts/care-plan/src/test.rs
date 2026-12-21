@@ -197,8 +197,8 @@ fn test_add_care_goal_success() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Reduce HbA1c below 7%"),
-        &Some(String::from_str(&env, "6.9")),
+        &enc_ref(&env),
+        &Some(enc_ref(&env)),
         &2_000_000u64,
         &Symbol::new(&env, "high"),
     );
@@ -215,7 +215,7 @@ fn test_add_care_goal_plan_not_found() {
     let result = client.try_add_care_goal(
         &999,
         &provider,
-        &String::from_str(&env, "Lose weight"),
+        &enc_ref(&env),
         &None,
         &2_000_000u64,
         &Symbol::new(&env, "medium"),
@@ -257,8 +257,8 @@ fn test_add_intervention_success() {
         &plan_id,
         &provider,
         &Symbol::new(&env, "medication"),
-        &String::from_str(&env, "Metformin 500mg"),
-        &String::from_str(&env, "Twice daily"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &Symbol::new(&env, "patient"),
     );
 
@@ -275,8 +275,8 @@ fn test_add_intervention_plan_not_found() {
         &999,
         &provider,
         &Symbol::new(&env, "exercise"),
-        &String::from_str(&env, "Walk 30 min"),
-        &String::from_str(&env, "Daily"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &Symbol::new(&env, "patient"),
     );
 
@@ -311,8 +311,8 @@ fn test_record_goal_progress_success() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Reduce HbA1c"),
-        &Some(String::from_str(&env, "7.0")),
+        &enc_ref(&env),
+        &Some(enc_ref(&env)),
         &2_000_000u64,
         &Symbol::new(&env, "high"),
     );
@@ -320,8 +320,8 @@ fn test_record_goal_progress_success() {
     client.record_goal_progress(
         &goal_id,
         &patient,
-        &String::from_str(&env, "7.5"),
-        &String::from_str(&env, "Progress noted"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &1_100_000u64,
     );
 }
@@ -335,8 +335,8 @@ fn test_record_goal_progress_goal_not_found() {
     let result = client.try_record_goal_progress(
         &999,
         &patient,
-        &String::from_str(&env, "7.2"),
-        &String::from_str(&env, "Note"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &1_100_000u64,
     );
 
@@ -367,7 +367,7 @@ fn test_record_goal_progress_on_achieved_goal_fails() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Reduce HbA1c"),
+        &enc_ref(&env),
         &None,
         &2_000_000u64,
         &Symbol::new(&env, "high"),
@@ -377,14 +377,14 @@ fn test_record_goal_progress_on_achieved_goal_fails() {
         &goal_id,
         &provider,
         &1_500_000u64,
-        &String::from_str(&env, "Target met"),
+        &enc_ref(&env),
     );
 
     let result = client.try_record_goal_progress(
         &goal_id,
         &patient,
-        &String::from_str(&env, "6.9"),
-        &String::from_str(&env, "Update"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &1_600_000u64,
     );
 
@@ -419,7 +419,7 @@ fn test_mark_goal_achieved_success() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Target HbA1c"),
+        &enc_ref(&env),
         &None,
         &2_000_000u64,
         &Symbol::new(&env, "high"),
@@ -429,7 +429,7 @@ fn test_mark_goal_achieved_success() {
         &goal_id,
         &provider,
         &1_500_000u64,
-        &String::from_str(&env, "Patient reached target"),
+        &enc_ref(&env),
     );
 }
 
@@ -457,7 +457,7 @@ fn test_mark_goal_achieved_twice_fails() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Target HbA1c"),
+        &enc_ref(&env),
         &None,
         &2_000_000u64,
         &Symbol::new(&env, "high"),
@@ -467,14 +467,14 @@ fn test_mark_goal_achieved_twice_fails() {
         &goal_id,
         &provider,
         &1_500_000u64,
-        &String::from_str(&env, "Done"),
+        &enc_ref(&env),
     );
 
     let result = client.try_mark_goal_achieved(
         &goal_id,
         &provider,
         &1_600_000u64,
-        &String::from_str(&env, "Again"),
+        &enc_ref(&env),
     );
 
     assert!(result.is_err());
@@ -509,7 +509,7 @@ fn test_add_barrier_success() {
         &plan_id,
         &patient,
         &Symbol::new(&env, "financial"),
-        &String::from_str(&env, "Cannot afford medication"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
 
@@ -541,14 +541,14 @@ fn test_resolve_barrier_success() {
         &plan_id,
         &patient,
         &Symbol::new(&env, "financial"),
-        &String::from_str(&env, "Cannot afford medication"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
 
     client.resolve_barrier(
         &barrier_id,
         &provider,
-        &String::from_str(&env, "Enrolled in assistance program"),
+        &enc_ref(&env),
         &1_100_000u64,
     );
 }
@@ -578,21 +578,21 @@ fn test_resolve_barrier_twice_fails() {
         &plan_id,
         &patient,
         &Symbol::new(&env, "financial"),
-        &String::from_str(&env, "Cannot afford medication"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
 
     client.resolve_barrier(
         &barrier_id,
         &provider,
-        &String::from_str(&env, "Resolved"),
+        &enc_ref(&env),
         &1_100_000u64,
     );
 
     let result = client.try_resolve_barrier(
         &barrier_id,
         &provider,
-        &String::from_str(&env, "Again"),
+        &enc_ref(&env),
         &1_200_000u64,
     );
 
@@ -609,7 +609,7 @@ fn test_add_barrier_plan_not_found() {
         &999,
         &patient,
         &Symbol::new(&env, "social"),
-        &String::from_str(&env, "No transport"),
+        &enc_ref(&env),
         &1_000_000u64,
     );
 
@@ -681,7 +681,7 @@ fn test_conduct_review_success() {
 
     let hash = BytesN::from_array(&env, &[1u8; 32]);
     let mut mods = Vec::new(&env);
-    mods.push_back(String::from_str(&env, "Increase exercise frequency"));
+    mods.push_back(enc_ref(&env));
 
     client.conduct_care_plan_review(&review_id, &provider, &hash, &mods, &true);
 }
@@ -792,7 +792,7 @@ fn test_assign_care_team_member_success() {
 
     let specialist = Address::generate(&env);
     let mut responsibilities = Vec::new(&env);
-    responsibilities.push_back(String::from_str(&env, "Monitor blood sugar"));
+    responsibilities.push_back(enc_ref(&env));
 
     client.assign_care_team_member(
         &plan_id,
@@ -832,9 +832,9 @@ fn test_assign_multiple_team_members() {
     let dietitian = Address::generate(&env);
 
     let mut r1 = Vec::new(&env);
-    r1.push_back(String::from_str(&env, "Wound care"));
+    r1.push_back(enc_ref(&env));
     let mut r2 = Vec::new(&env);
-    r2.push_back(String::from_str(&env, "Nutrition plan"));
+    r2.push_back(enc_ref(&env));
 
     client.assign_care_team_member(
         &plan_id,
@@ -894,7 +894,7 @@ fn test_get_care_plan_summary_excludes_achieved_goals() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Active goal"),
+        &enc_ref(&env),
         &None,
         &2_000_000u64,
         &Symbol::new(&env, "high"),
@@ -903,7 +903,7 @@ fn test_get_care_plan_summary_excludes_achieved_goals() {
     let achieved_goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Achieved goal"),
+        &enc_ref(&env),
         &None,
         &2_000_000u64,
         &Symbol::new(&env, "low"),
@@ -913,7 +913,7 @@ fn test_get_care_plan_summary_excludes_achieved_goals() {
         &achieved_goal_id,
         &provider,
         &1_500_000u64,
-        &String::from_str(&env, "Done"),
+        &enc_ref(&env),
     );
 
     let summary = client.get_care_plan_summary(&plan_id, &provider);
@@ -953,8 +953,8 @@ fn test_full_care_plan_workflow() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "HbA1c below 7%"),
-        &Some(String::from_str(&env, "6.9")),
+        &enc_ref(&env),
+        &Some(enc_ref(&env)),
         &3_000_000u64,
         &Symbol::new(&env, "high"),
     );
@@ -964,8 +964,8 @@ fn test_full_care_plan_workflow() {
         &plan_id,
         &provider,
         &Symbol::new(&env, "medication"),
-        &String::from_str(&env, "Metformin"),
-        &String::from_str(&env, "Twice daily"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &Symbol::new(&env, "patient"),
     );
 
@@ -974,7 +974,7 @@ fn test_full_care_plan_workflow() {
         &plan_id,
         &patient,
         &Symbol::new(&env, "financial"),
-        &String::from_str(&env, "Cannot afford test strips"),
+        &enc_ref(&env),
         &1_100_000u64,
     );
 
@@ -982,15 +982,15 @@ fn test_full_care_plan_workflow() {
     client.record_goal_progress(
         &goal_id,
         &patient,
-        &String::from_str(&env, "7.8"),
-        &String::from_str(&env, "Improving"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &1_200_000u64,
     );
 
     // 6. Assign team member
     let nurse = Address::generate(&env);
     let mut responsibilities = Vec::new(&env);
-    responsibilities.push_back(String::from_str(&env, "Check vitals"));
+    responsibilities.push_back(enc_ref(&env));
 
     client.assign_care_team_member(
         &plan_id,
@@ -1004,7 +1004,7 @@ fn test_full_care_plan_workflow() {
     client.resolve_barrier(
         &barrier_id,
         &provider,
-        &String::from_str(&env, "Patient enrolled in assistance program"),
+        &enc_ref(&env),
         &1_300_000u64,
     );
 
@@ -1019,7 +1019,7 @@ fn test_full_care_plan_workflow() {
     // 9. Conduct review
     let hash = BytesN::from_array(&env, &[9u8; 32]);
     let mut mods = Vec::new(&env);
-    mods.push_back(String::from_str(&env, "Increase Metformin to 1000mg"));
+    mods.push_back(enc_ref(&env));
 
     client.conduct_care_plan_review(&review_id, &provider, &hash, &mods, &true);
 
@@ -1028,7 +1028,7 @@ fn test_full_care_plan_workflow() {
         &goal_id,
         &provider,
         &2_500_000u64,
-        &String::from_str(&env, "Patient reached HbA1c target"),
+        &enc_ref(&env),
     );
 
     // 11. Verify summary
@@ -1155,7 +1155,7 @@ fn test_add_care_goal_after_deregister_patient_fails() {
     let result = client.try_add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "New goal"),
+        &enc_ref(&env),
         &None,
         &1_100_000u64,
         &Symbol::new(&env, "high"),
@@ -1195,8 +1195,8 @@ fn test_plan_child_mutators_reject_on_closed_plan() {
         &plan_id,
         &provider,
         &Symbol::new(&env, "medication"),
-        &String::from_str(&env, "Take medication"),
-        &String::from_str(&env, "daily"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &Symbol::new(&env, "patient"),
     );
     assert_eq!(add_intervention, Err(Ok(Error::CarePlanClosed)));
@@ -1205,7 +1205,7 @@ fn test_plan_child_mutators_reject_on_closed_plan() {
         &plan_id,
         &provider,
         &Symbol::new(&env, "cost"),
-        &String::from_str(&env, "Cannot afford medication"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
     assert_eq!(add_barrier, Err(Ok(Error::CarePlanClosed)));
@@ -1248,7 +1248,7 @@ fn test_mark_goal_achieved_and_resolve_barrier_allowed_on_closed_plan() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Lower BP to <130/80"),
+        &enc_ref(&env),
         &None,
         &1_100_000u64,
         &Symbol::new(&env, "high"),
@@ -1257,7 +1257,7 @@ fn test_mark_goal_achieved_and_resolve_barrier_allowed_on_closed_plan() {
         &plan_id,
         &provider,
         &Symbol::new(&env, "cost"),
-        &String::from_str(&env, "Cannot afford medication"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
 
@@ -1268,12 +1268,12 @@ fn test_mark_goal_achieved_and_resolve_barrier_allowed_on_closed_plan() {
         &goal_id,
         &provider,
         &1_150_000u64,
-        &String::from_str(&env, "BP normalized before discontinuation"),
+        &enc_ref(&env),
     );
     client.resolve_barrier(
         &barrier_id,
         &provider,
-        &String::from_str(&env, "Financial assistance arranged"),
+        &enc_ref(&env),
         &1_150_000u64,
     );
 }
@@ -1291,7 +1291,7 @@ fn test_add_care_goal_rejects_unbound_caller() {
     let result = client.try_add_care_goal(
         &plan_id,
         &unbound_address,
-        &String::from_str(&env, "Test Goal"),
+        &enc_ref(&env),
         &None,
         &1_100_000u64,
         &Symbol::new(&env, "high"),
@@ -1309,8 +1309,8 @@ fn test_add_intervention_rejects_unbound_caller() {
         &plan_id,
         &unbound_address,
         &Symbol::new(&env, "medication"),
-        &String::from_str(&env, "Take medication"),
-        &String::from_str(&env, "Daily"),
+        &enc_ref(&env),
+        &enc_ref(&env),
         &Symbol::new(&env, "provider"),
     );
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
@@ -1326,7 +1326,7 @@ fn test_add_barrier_rejects_unbound_caller() {
         &plan_id,
         &unbound_address,
         &Symbol::new(&env, "social"),
-        &String::from_str(&env, "Lack of transportation"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
@@ -1356,7 +1356,7 @@ fn test_mark_goal_achieved_rejects_unbound_caller() {
     let goal_id = client.add_care_goal(
         &plan_id,
         &provider,
-        &String::from_str(&env, "Test Goal"),
+        &enc_ref(&env),
         &None,
         &1_100_000u64,
         &Symbol::new(&env, "high"),
@@ -1366,7 +1366,7 @@ fn test_mark_goal_achieved_rejects_unbound_caller() {
         &goal_id,
         &unbound_address,
         &1_100_000u64,
-        &String::from_str(&env, "Goal achieved"),
+        &enc_ref(&env),
     );
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
 }
@@ -1381,14 +1381,14 @@ fn test_resolve_barrier_rejects_unbound_caller() {
         &plan_id,
         &provider,
         &Symbol::new(&env, "social"),
-        &String::from_str(&env, "Lack of transportation"),
+        &enc_ref(&env),
         &1_050_000u64,
     );
 
     let result = client.try_resolve_barrier(
         &barrier_id,
         &unbound_address,
-        &String::from_str(&env, "Provided transportation"),
+        &enc_ref(&env),
         &1_100_000u64,
     );
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
