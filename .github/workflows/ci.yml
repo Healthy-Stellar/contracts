@@ -273,6 +273,69 @@ jobs:
           fi
           echo "No truncation markers found."
 
+  pinned-crates-check:
+    name: Pinned Crates Compile Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-git-
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-target-
+
+      - name: Check pinned crates compile (catches mid-file truncations without markers)
+        run: |
+          set -uo pipefail
+          # Pinned list of crates expected to compile. Add a crate here once it
+          # builds cleanly so a silent mid-file truncation (#1224) is caught even
+          # when it lacks a '/* … truncated N chars' marker comment.
+          PINNED_CRATES=(
+            dental-records
+            medical-claims
+            prior-authorization
+            shared
+            patient-registry
+          )
+          LOG=$(mktemp)
+          cargo check --workspace --keep-going --tests 2>&1 | tee "$LOG" || true
+          FAIL=0
+          for crate in "${PINNED_CRATES[@]}"; do
+            if grep -qE "error(\[E[0-9]+\])?:.*could not compile \`${crate}\`" "$LOG"; then
+              echo "::error::Pinned crate '${crate}' failed to compile."
+              FAIL=1
+            elif ! grep -qE "Checking ${crate} v" "$LOG"; then
+              echo "::error::Pinned crate '${crate}' was not checked by cargo (missing from workspace or renamed?)."
+              FAIL=1
+            else
+              echo "Pinned crate '${crate}' compiled."
+            fi
+          done
+          exit $FAIL
+
   api-surface-diff:
     name: API Surface Diff
     runs-on: ubuntu-latest
