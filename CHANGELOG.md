@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### financial-records — API restored to the pre-#1059 surface (#1235)
+
+#### Changed
+- **BREAKING:** The `#1059` build fix replaced the contract with a different API. That API is
+  reverted to the original surface: `add_financial_record`, `get_financial_records`,
+  `get_records_by_date_range`, `get_records_by_type`, `grant_access`, `revoke_access`,
+  `deregister_patient(owner, max_items)`. The `initialize`, `create_record`, `get_record`,
+  `update_record_status`, `record_payment`, `submit_claim`, `process_claim`, `has_access`,
+  `get_patient_records` and `set_paused` entry points are removed. Any frontend built on the
+  `#1059` API must be ported.
+- `deregister_patient` takes a `max_items` budget and must be called repeatedly until it returns `0`.
+- Every read (`get_financial_records`, `get_records_by_date_range`, `get_records_by_type`) now
+  calls `caller.require_auth()` and requires the owner or an active grant.
+- Grant and revoke events are published as `grant` and `revoke`. Each successful read emits
+  `rec_read` (reader, patient).
+
 ### workspace — `initialize` replaced by `__constructor` (#949)
 
 #### Changed
