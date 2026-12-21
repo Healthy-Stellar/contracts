@@ -184,8 +184,8 @@ pub enum DataKey {
 #[contract]
 pub struct HospitalRegistry;
 
-fn audit_hash<T: ToXdr>(env: &Env, value: &T) -> BytesN<32> {
-    env.crypto().sha256(&value.to_xdr(env)).into()
+fn audit_hash<T: ToXdr + Clone>(env: &Env, value: &T) -> BytesN<32> {
+    env.crypto().sha256(&value.clone().to_xdr(env)).into()
 }
 
 #[contractimpl]
