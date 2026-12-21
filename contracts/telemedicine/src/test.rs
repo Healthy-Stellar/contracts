@@ -111,7 +111,7 @@ fn test_telemedicine_lifecycle() {
     assert_eq!(rx_id, 1);
 
     // Verify prescription was persisted
-    let stored_rx = client.get_prescription(&rx_id);
+    let stored_rx = client.get_prescription(&provider_id, &rx_id);
     assert_eq!(stored_rx.medication_name, rx_request.medication_name);
     assert_eq!(stored_rx.dosage, rx_request.dosage);
     assert_eq!(stored_rx.is_controlled_substance, rx_request.is_controlled_substance);
@@ -524,11 +524,17 @@ fn test_multiple_prescriptions_persist_by_rx_id() {
     assert_eq!(id_one, 1);
     assert_eq!(id_two, 2);
 
-    assert_eq!(client.get_prescription(&id_one), rx_one);
-    assert_eq!(client.get_prescription(&id_two), rx_two);
+    assert_eq!(
+        client.get_prescription(&provider, &id_one).medication_name,
+        rx_one.medication_name
+    );
+    assert_eq!(
+        client.get_prescription(&provider, &id_two).medication_name,
+        rx_two.medication_name
+    );
 
     // Unknown rx_id is rejected rather than returning stale data.
-    assert!(client.try_get_prescription(&3).is_err());
+    assert!(client.try_get_prescription(&provider, &3).is_err());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use crate::types::{
-    DataKey, EligibilityResult, Error, JurisdictionPolicy, ProviderLicense, PrescriptionRequest,
-    ProviderSessionWindow, RateLimitConfig, SessionRecord, VirtualVisit, VisitStatus,
+    DataKey, EligibilityResult, Error, JurisdictionPolicy, Prescription, PrescriptionRequest,
+    ProviderLicense, ProviderSessionWindow, RateLimitConfig, SessionRecord, VirtualVisit,
+    VisitStatus,
 };
 use soroban_sdk::{
     contract, contractclient, contractimpl, panic_with_error, xdr::ToXdr, Address, BytesN,
@@ -651,16 +652,24 @@ impl TelemedicineContract {
             .persistent()
             .set(&DataKey::PrescriptionCount, &rx_id);
 
+        // Store patient and prescriber so reads can be authorized to those parties.
         let prescription_key = DataKey::Prescription(rx_id);
-        env.storage()
-            .persistent()
-            .set(&prescription_key, &prescription_details);
+        let prescription = Prescription {
+            rx_id,
+            patient_id,
+            prescriber_id: provider_id,
+            medication_name: prescription_details.medication_name,
+            dosage: prescription_details.dosage,
+            frequency: prescription_details.frequency,
+            duration_days: prescription_details.duration_days,
+            is_controlled_substance: prescription_details.is_controlled_substance,
+        };
+        env.storage().persistent().set(&prescription_key, &prescription);
         extend_critical_ttl(&env, &prescription_key);
 
-        env.events().publish(
-            (Symbol::new(&env, "prescription_issued"), visit_id),
-            (patient_id, prescription_details.medication_name, rx_id),
-        );
+        // Event carries only the rx_id: no patient address, medication or other PHI.
+        env.events()
+            .publish((Symbol::new(&env, "prescription_issued"), visit_id), rx_id);
 
         Ok(rx_id)
     }
@@ -691,17 +700,53 @@ impl TelemedicineContract {
         Ok(())
     }
 
-    /// Retrieve a prescription by its rx_id.
-    pub fn get_prescription(
+    /// Grant or revoke a pharmacy's right to read prescriptions (admin only).
+    pub fn set_authorized_pharmacy(
         env: Env,
-        rx_id: u64,
-    ) -> Result<PrescriptionRequest, Error> {
-        let prescription_key = DataKey::Prescription(rx_id);
-        extend_critical_ttl_if_exists(&env, &prescription_key);
+        admin: Address,
+        pharmacy: Address,
+        authorized: bool,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotAuthorized)?;
+        if admin != stored_admin {
+            return Err(Error::NotAuthorized);
+        }
         env.storage()
             .persistent()
+            .set(&DataKey::AuthorizedPharmacy(pharmacy), &authorized);
+        Ok(())
+    }
+
+    /// Retrieve a prescription by its rx_id. Readable only by the patient, the
+    /// prescriber, or a pharmacy with an active grant.
+    pub fn get_prescription(env: Env, caller: Address, rx_id: u64) -> Result<Prescription, Error> {
+        caller.require_auth();
+        let prescription_key = DataKey::Prescription(rx_id);
+        extend_critical_ttl_if_exists(&env, &prescription_key);
+        let prescription: Prescription = env
+            .storage()
+            .persistent()
             .get(&prescription_key)
-            .ok_or(Error::VisitNotFound)
+            .ok_or(Error::VisitNotFound)?;
+
+        let is_authorized_pharmacy: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AuthorizedPharmacy(caller.clone()))
+            .unwrap_or(false);
+        if caller != prescription.patient_id
+            && caller != prescription.prescriber_id
+            && !is_authorized_pharmacy
+        {
+            return Err(Error::NotAuthorized);
+        }
+        Ok(prescription)
     }
 }
 
