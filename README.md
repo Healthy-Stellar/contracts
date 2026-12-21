@@ -62,7 +62,7 @@ The system is organised as a Cargo workspace. Each contract lives in its own cra
 | `contracts/rehabilitation-services` | Rehabilitation program tracking |
 | `contracts/telemedicine` | Telemedicine session management |
 | `contracts/upgrade-governance` | Contract upgrade governance |
-| `contracts/zk-eligibility-verifier` | Zero-knowledge eligibility verification |
+| `contracts/zk-eligibility-verifier` | Eligibility verifier interface (ZK verification not yet implemented; see `MAINNET_READINESS.md`) |
 
 ## Architecture Decision Records
 
