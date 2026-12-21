@@ -43,7 +43,7 @@ use shared::privacy::{
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, Bytes,
-    BytesN, Env, String, Vec,
+    BytesN, Env, String, Symbol, Vec,
 };
 
 /// Maximum number of records allowed in a single `create_records_batch` call.
@@ -327,9 +327,14 @@ impl HealthRecords {
             .get(&idx_key)
             .unwrap_or(Vec::new(&env));
         if !providers.iter().any(|p| p == provider) {
-            providers.push_back(provider);
+            providers.push_back(provider.clone());
             env.storage().persistent().set(&idx_key, &providers);
         }
+
+        env.events().publish(
+            (Symbol::new(&env, "cons_grant"), patient),
+            provider,
+        );
 
         Ok(())
     }
@@ -363,6 +368,11 @@ impl HealthRecords {
             }
             env.storage().persistent().set(&idx_key, &remaining);
         }
+
+        env.events().publish(
+            (Symbol::new(&env, "cons_revoke"), patient),
+            provider,
+        );
 
         Ok(())
     }
@@ -608,6 +618,11 @@ impl HealthRecords {
             .set(&DataKey::Record(record_id), &record);
         index_record_by_category(&env, record_category, record_id);
 
+        env.events().publish(
+            (symbol_short!("rec_new"), record_id),
+            (record.patient.clone(), record.provider.clone()),
+        );
+
         Ok(record_id)
     }
 
@@ -760,6 +775,11 @@ impl HealthRecords {
             index_record_by_category(&env, input.record_category, record_id);
             index_record_by_patient(&env, &input.patient, record_id);
 
+            env.events().publish(
+                (symbol_short!("rec_new"), record_id),
+                (input.patient.clone(), provider.clone()),
+            );
+
             ids.push_back(record_id);
         }
 
@@ -836,7 +856,11 @@ impl HealthRecords {
     ///
     /// - Saves the current record under `DataKey::RecordVersion(record_id, current_version)`.
     /// - Increments `version` by one and stores the updated record under `DataKey::Record(record_id)`.
-    /// - Caller must be the patient or a consented provider.
+    /// - Caller must be the provider who authored the record and still hold active write consent.
+    ///   Other consented providers and the patient are rejected: patients request amendments,
+    ///   they do not overwrite clinician documentation, and an edit must not be attributed to
+    ///   an author who did not write it.
+    /// - Emits `rec_upd` on topic `(record_id)` with data `(new_version, caller)`.
     pub fn update_record(
         env: Env,
         caller: Address,
@@ -864,12 +888,13 @@ impl HealthRecords {
             return Err(Error::Deregistering);
         }
 
-        if caller != record.patient {
-            match get_active_consent(&env, &record.patient, &caller) {
-                None => return Err(Error::Unauthorized),
-                Some(s) if !s.can_write => return Err(Error::Unauthorized),
-                _ => {}
-            }
+        if caller != record.provider {
+            return Err(Error::Unauthorized);
+        }
+        match get_active_consent(&env, &record.patient, &caller) {
+            None => return Err(Error::Unauthorized),
+            Some(s) if !s.can_write => return Err(Error::Unauthorized),
+            _ => {}
         }
 
         // Archive the current version before overwriting.
@@ -907,6 +932,11 @@ impl HealthRecords {
         env.storage()
             .persistent()
             .set(&DataKey::Record(record_id), &record);
+
+        env.events().publish(
+            (symbol_short!("rec_upd"), record_id),
+            (new_version, caller),
+        );
 
         Ok(new_version)
     }
