@@ -347,7 +347,7 @@ impl ClinicalTrialContract {
 
         // Populate disqualifying_factors from failed inclusion and matched exclusion rules
         for (i, artifact) in evaluation_artifacts.iter().enumerate() {
-            if i < criteria.inclusion_criteria.len() {
+            if (i as u32) < criteria.inclusion_criteria.len() {
                 // Inclusion rule
                 if !artifact.passed {
                     disqualifying_factors.push_back(artifact.explanation.clone());

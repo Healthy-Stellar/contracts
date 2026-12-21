@@ -177,7 +177,8 @@ impl HospitalDischargeContract {
             readiness_level: readiness.clone(),
             assessed_by: caller.clone(),
             assessed_at: env.ledger().timestamp(),
-            notes_hash: env.crypto().sha256(&notes.into()),
+            notes_hash: env.crypto().sha256(&notes.into()).into(),
+            notes,
         };
 
         // Store assessment
@@ -222,8 +223,15 @@ impl HospitalDischargeContract {
         // Gate on readiness: latest assessment must be Ready, or an override must be recorded.
         Self::require_ready_or_override(&env, discharge_plan_id, override_reason_hash, approver)?;
 
+        // Append-only history: each new order bumps the version instead of
+        // overwriting the previous one.
+        let version = get_discharge_orders(&env, discharge_plan_id)
+            .map(|existing| existing.len() + 1)
+            .unwrap_or(1);
+
         let orders = DischargeOrders {
             discharge_plan_id,
+            version,
             medications,
             instructions,
             restrictions,
@@ -809,6 +817,11 @@ impl HospitalDischargeContract {
         let assessment = get_readiness_assessment(env, plan_id)?;
         if assessment.readiness_level == ReadinessLevel::Ready {
             return Ok(());
+        }
+        // A NotReady assessment blocks discharge orders outright; only
+        // NeedsPreparation may proceed with a recorded override.
+        if assessment.readiness_level == ReadinessLevel::NotReady {
+            return Err(Error::NotReady);
         }
         match (override_reason_hash, approver) {
             (Some(reason_hash), Some(approver)) => {
