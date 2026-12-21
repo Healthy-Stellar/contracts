@@ -23,6 +23,15 @@ fn register(env: &Env) -> NutritionCareContractClient<'_> {
     NutritionCareContractClient::new(env, &id)
 }
 
+/// Register the contract with `admin` bound at construction (no pointers set).
+fn register_with_admin<'a>(env: &'a Env, admin: &Address) -> NutritionCareContractClient<'a> {
+    let id = env.register(
+        NutritionCareContract,
+        (admin.clone(), None::<Address>, None::<Address>),
+    );
+    NutritionCareContractClient::new(env, &id)
+}
+
 /// Create a minimal assessment and return its id.
 fn create_assessment(
     env: &Env,
@@ -1664,7 +1673,8 @@ fn test_link_to_care_plan_no_address_configured() {
 #[test]
 fn test_link_to_care_plan_success_and_idempotent() {
     let (env, patient, dietitian, _provider) = setup();
-    let client = register(&env);
+    let admin = Address::generate(&env);
+    let client = register_with_admin(&env, &admin);
     let (_, care_plan_id) = create_plan(&env, &client, &patient, &dietitian);
 
     let outcome_id = client.link_outcome(
@@ -1675,8 +1685,6 @@ fn test_link_to_care_plan_success_and_idempotent() {
         &1_000_000u64,
     );
 
-    let admin = Address::generate(&env);
-    client.init_contraindication_admin(&admin);
     let dummy_care_plan_contract = Address::generate(&env);
     client.set_care_plan_contract(&admin, &dummy_care_plan_contract);
 
@@ -1693,7 +1701,8 @@ fn test_link_to_care_plan_success_and_idempotent() {
 #[test]
 fn test_link_to_care_plan_rejects_unauthorized_caller() {
     let (env, patient, dietitian, _provider) = setup();
-    let client = register(&env);
+    let admin = Address::generate(&env);
+    let client = register_with_admin(&env, &admin);
     let (_, care_plan_id) = create_plan(&env, &client, &patient, &dietitian);
 
     let outcome_id = client.link_outcome(
@@ -1704,8 +1713,6 @@ fn test_link_to_care_plan_rejects_unauthorized_caller() {
         &1_000_000u64,
     );
 
-    let admin = Address::generate(&env);
-    client.init_contraindication_admin(&admin);
     client.set_care_plan_contract(&admin, &Address::generate(&env));
 
     let attacker = Address::generate(&env);
@@ -1717,7 +1724,8 @@ fn test_link_to_care_plan_rejects_unauthorized_caller() {
 #[should_panic]
 fn test_link_to_care_plan_requires_caller_auth() {
     let (env, patient, dietitian, _provider) = setup();
-    let client = register(&env);
+    let admin = Address::generate(&env);
+    let client = register_with_admin(&env, &admin);
     let (_, care_plan_id) = create_plan(&env, &client, &patient, &dietitian);
 
     let outcome_id = client.link_outcome(
@@ -1728,8 +1736,6 @@ fn test_link_to_care_plan_requires_caller_auth() {
         &1_000_000u64,
     );
 
-    let admin = Address::generate(&env);
-    client.init_contraindication_admin(&admin);
     client.set_care_plan_contract(&admin, &Address::generate(&env));
 
     // The dietitian is authorized on the plan but does not sign.
@@ -1742,22 +1748,11 @@ fn test_link_to_care_plan_requires_caller_auth() {
 // -----------------------------------------------------------------------
 
 #[test]
-fn test_set_care_plan_contract_rejects_when_no_admin_configured() {
-    let (env, _, _, _) = setup();
-    let client = register(&env);
-    let caller = Address::generate(&env);
-
-    let result = client.try_set_care_plan_contract(&caller, &Address::generate(&env));
-    assert_eq!(result, Err(Ok(Error::Unauthorized)));
-}
-
-#[test]
 fn test_set_care_plan_contract_rejects_non_admin() {
     let (env, _, _, _) = setup();
-    let client = register(&env);
     let admin = Address::generate(&env);
+    let client = register_with_admin(&env, &admin);
     let attacker = Address::generate(&env);
-    client.init_contraindication_admin(&admin);
 
     let result = client.try_set_care_plan_contract(&attacker, &Address::generate(&env));
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
@@ -1771,14 +1766,12 @@ fn test_set_care_plan_contract_rejects_non_admin() {
 // -----------------------------------------------------------------------
 
 #[test]
-fn test_set_contraindication_admin_first_call_succeeds() {
+fn test_constructor_admin_can_manage_contraindication_list() {
     let (env, _, _, _) = setup();
-    let client = register(&env);
     let admin = Address::generate(&env);
+    let client = register_with_admin(&env, &admin);
 
-    client.set_contraindication_admin(&admin);
-
-    // Admin can now manage the contraindication list.
+    // Admin bound at construction can manage the contraindication list.
     client.add_contraindication(
         &admin,
         &symbol_short!("renal"),
@@ -1787,28 +1780,13 @@ fn test_set_contraindication_admin_first_call_succeeds() {
 }
 
 #[test]
-fn test_set_contraindication_admin_rejects_second_different_caller() {
-    let (env, _, _, _) = setup();
-    let client = register(&env);
-    let admin = Address::generate(&env);
-    let attacker = Address::generate(&env);
-
-    client.set_contraindication_admin(&admin);
-
-    let result = client.try_set_contraindication_admin(&attacker);
-    assert!(result.is_err());
-}
-
-#[test]
 fn test_hijacked_admin_rejected_by_downstream_functions() {
     let (env, _, _, _) = setup();
-    let client = register(&env);
     let admin = Address::generate(&env);
+    let client = register_with_admin(&env, &admin);
     let attacker = Address::generate(&env);
 
-    client.set_contraindication_admin(&admin);
-    // Attacker's attempt to self-appoint is rejected (see test above);
-    // downstream functions must therefore reject the attacker as admin.
+    // Non-admin callers must be rejected by downstream admin functions.
     let add_result = client.try_add_contraindication(
         &attacker,
         &symbol_short!("renal"),
@@ -1828,15 +1806,3 @@ fn test_hijacked_admin_rejected_by_downstream_functions() {
     assert!(set_rx_result.is_err());
 }
 
-#[test]
-fn test_init_contraindication_admin_once() {
-    let (env, _, _, _) = setup();
-    let client = register(&env);
-    let admin = Address::generate(&env);
-    let attacker = Address::generate(&env);
-
-    client.init_contraindication_admin(&admin);
-
-    let result = client.try_init_contraindication_admin(&attacker);
-    assert!(result.is_err());
-}
