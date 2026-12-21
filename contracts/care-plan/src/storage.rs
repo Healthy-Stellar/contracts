@@ -2,7 +2,8 @@ use shared::counters::safe_increment_persistent;
 use soroban_sdk::{Address, Env, Vec};
 
 use crate::types::{
-    Barrier, CareGoal, CarePlan, CareReview, CareTeamMember, DataKey, Intervention,
+    Barrier, CareGoal, CarePlan, CareReview, CareTeamMember, DataKey, Error, Intervention,
+    ProgressEntry,
 };
 
 // -----------------------------------------------------------------------
@@ -69,6 +70,61 @@ pub fn save_goal(env: &Env, goal: &CareGoal) {
 
 pub fn load_goal(env: &Env, goal_id: u64) -> Option<CareGoal> {
     env.storage().persistent().get(&DataKey::Goal(goal_id))
+}
+
+/// Number of progress entries recorded against a goal.
+pub fn goal_progress_count(env: &Env, goal_id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::GoalProgressCount(goal_id))
+        .unwrap_or(0)
+}
+
+/// Appends a progress entry under the goal's next sequence number.
+pub fn push_goal_progress(env: &Env, goal_id: u64, entry: &ProgressEntry) {
+    let seq = goal_progress_count(env, goal_id);
+    env.storage()
+        .persistent()
+        .set(&DataKey::GoalProgress(goal_id, seq), entry);
+    env.storage()
+        .persistent()
+        .set(&DataKey::GoalProgressCount(goal_id), &(seq + 1));
+}
+
+/// Returns up to `limit` progress entries starting at sequence number `start`.
+pub fn load_goal_progress_page(
+    env: &Env,
+    goal_id: u64,
+    start: u32,
+    limit: u32,
+) -> Vec<ProgressEntry> {
+    let end = start
+        .saturating_add(limit)
+        .min(goal_progress_count(env, goal_id));
+    let mut page = Vec::new(env);
+    for seq in start..end {
+        if let Some(entry) = env
+            .storage()
+            .persistent()
+            .get(&DataKey::GoalProgress(goal_id, seq))
+        {
+            page.push_back(entry);
+        }
+    }
+    page
+}
+
+/// Fails with `PlanIndexFull` if the per-plan index under `key` has reached `max` entries.
+pub fn ensure_plan_index_capacity(env: &Env, key: DataKey, max: u32) -> Result<(), Error> {
+    let ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+    if ids.len() >= max {
+        return Err(Error::PlanIndexFull);
+    }
+    Ok(())
 }
 
 pub fn add_plan_goal(env: &Env, care_plan_id: u64, goal_id: u64) {
