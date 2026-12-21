@@ -145,6 +145,7 @@ impl ClinicalGuidelineContract {
         };
 
         env.storage().persistent().set(&key, &metadata);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("reg_guide"), guideline_id),
@@ -188,6 +189,7 @@ impl ClinicalGuidelineContract {
         };
 
         env.storage().persistent().set(&key, &metadata);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("upd_guide"), guideline_id),
@@ -225,12 +227,13 @@ impl ClinicalGuidelineContract {
             created_at: env.ledger().timestamp(),
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Reminder(patient_id.clone(), reminder_id), &reminder);
+        let reminder_key = DataKey::Reminder(patient_id.clone(), reminder_id);
+        env.storage().persistent().set(&reminder_key, &reminder);
+        ttl_config::extend_critical_ttl(&env, &reminder_key);
         env.storage()
             .persistent()
             .set(&counter_key, &(reminder_id + 1));
+        ttl_config::extend_critical_ttl(&env, &counter_key);
 
         env.events().publish(
             (symbol_short!("create_rem"), reminder_id),
@@ -253,9 +256,11 @@ impl ClinicalGuidelineContract {
         if caller != patient_id && !Self::is_provider_registered(&env, &caller) {
             return Err(Error::NotAuthorized);
         }
+        let key = DataKey::Reminder(patient_id, reminder_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::Reminder(patient_id, reminder_id))
+            .get(&key)
             .ok_or(Error::GuidelineNotFound)
     }
 
