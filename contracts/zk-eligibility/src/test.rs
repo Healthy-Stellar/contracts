@@ -469,6 +469,35 @@ fn test_nullifier_recorded_after_valid_proof() {
 }
 
 #[test]
+fn test_nullifier_enforced_after_default_persistent_ttl() {
+    // A nullifier written at T must still be enforced after the ledger passes
+    // the default persistent TTL, without any archival restore.
+    let (env, admin, client) = setup();
+    let vk_bytes = vk(&env, 0xAA);
+    client.register_verifier_key(&admin, &1u32, &vk_bytes);
+    let subject = Address::generate(&env);
+    let bundle = valid_bundle(&env, &vk_bytes, &subject, 1);
+    let nullifier: BytesN<32> = bundle.public_inputs.get(2).unwrap();
+
+    client.verify_eligibility(&subject, &bundle);
+    assert!(client.is_nullified(&nullifier));
+
+    // Advance well past the default persistent TTL.
+    let default_ttl = env.storage().max_ttl();
+    env.ledger().with_mut(|l| {
+        l.timestamp += default_ttl as u64 + 1;
+    });
+
+    // The nullifier entry must still be present and enforced.
+    assert!(client.is_nullified(&nullifier));
+    let err = client
+        .try_verify_eligibility(&subject, &bundle)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, Error::ProofAlreadyUsed);
+}
+
+#[test]
 fn test_rerandomized_proof_still_rejected_as_replay() {
     // Groth16 proofs are malleable: a re-encoded proof has different bytes but
     // the same statement. The nullifier must be derived from the circuit, so

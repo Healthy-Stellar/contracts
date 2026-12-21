@@ -201,14 +201,19 @@ impl UpgradeGovernance {
             panic!("invalid threshold");
         }
         env.storage().persistent().set(&DataKey::Signers, &signers);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Signers);
         env.storage()
             .persistent()
             .set(&DataKey::Threshold, &threshold);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Threshold);
         env.storage().persistent().set(&DataKey::NextId, &0u64);
+        ttl_config::extend_critical_ttl(&env, &DataKey::NextId);
         env.storage().persistent().set(&DataKey::Initialized, &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Initialized);
         env.storage()
             .persistent()
             .set(&DataKey::SchemaVersion, &1u32);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SchemaVersion);
     }
 
     pub fn propose_upgrade(
@@ -262,9 +267,11 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
         env.storage()
             .persistent()
             .set(&DataKey::NextId, &(proposal_id + 1));
+        ttl_config::extend_critical_ttl(&env, &DataKey::NextId);
 
         UpgradeProposed {
             proposal_id,
@@ -346,9 +353,11 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
         env.storage()
             .persistent()
             .set(&DataKey::NextId, &(proposal_id + 1));
+        ttl_config::extend_critical_ttl(&env, &DataKey::NextId);
 
         env.events()
             .publish((symbol_short!("emrg_prop"), proposal_id), new_wasm_hash);
@@ -368,6 +377,10 @@ impl UpgradeGovernance {
         env.storage().persistent().set(
             &DataKey::ApprovedArtifactMetadata(artifact_metadata_hash.clone()),
             &true,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ApprovedArtifactMetadata(artifact_metadata_hash.clone()),
         );
         env.events()
             .publish((symbol_short!("meta_appr"), caller), artifact_metadata_hash);
@@ -413,6 +426,7 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
 
         UpgradeVoteCast {
             proposal_id,
@@ -473,12 +487,12 @@ impl UpgradeGovernance {
             return Err(Error::TimelockActive);
         }
 
+        let approved_key = DataKey::ApprovedArtifactMetadata(proposal.artifact_metadata_hash.clone());
+        ttl_config::extend_critical_ttl_if_exists(&env, &approved_key);
         let approved = env
             .storage()
             .persistent()
-            .get::<DataKey, bool>(&DataKey::ApprovedArtifactMetadata(
-                proposal.artifact_metadata_hash.clone(),
-            ))
+            .get::<DataKey, bool>(&approved_key)
             .ok_or(Error::UnapprovedArtifactMetadata)?;
         if !approved {
             return Err(Error::UnapprovedArtifactMetadata);
@@ -503,6 +517,7 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
 
         let wasm_hash = proposal.new_wasm_hash.clone();
         env.deployer()
@@ -550,6 +565,7 @@ impl UpgradeGovernance {
                 env.storage()
                     .persistent()
                     .set(&DataKey::CancelVotes(proposal_id), &cancel_votes);
+                ttl_config::extend_critical_ttl(&env, &DataKey::CancelVotes(proposal_id));
             }
 
             let threshold: u32 = env
@@ -572,6 +588,7 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
 
         UpgradeCancelled {
             proposal_id,
@@ -620,6 +637,7 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::SchemaVersion, &to_version);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SchemaVersion);
 
         env.events().publish(
             (symbol_short!("sch_migr"), caller),
@@ -672,6 +690,7 @@ impl UpgradeGovernance {
     }
 
     fn load_votable_proposal(env: &Env, proposal_id: u64) -> Result<UpgradeProposal, Error> {
+        ttl_config::extend_critical_ttl_if_exists(env, &DataKey::Proposal(proposal_id));
         let proposal: UpgradeProposal = env
             .storage()
             .persistent()
@@ -719,6 +738,7 @@ impl UpgradeGovernance {
     }
 
     fn assert_signer(env: &Env, who: &Address) -> Result<(), Error> {
+        ttl_config::extend_critical_ttl_if_exists(env, &DataKey::Signers);
         let signers: Vec<Address> = env
             .storage()
             .persistent()
