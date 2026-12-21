@@ -194,6 +194,23 @@ pub struct ClinicalTrialContract;
 
 #[contractimpl]
 impl ClinicalTrialContract {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     /// Initialize the contract with an admin address and the patient registry.
     ///
     /// Runs atomically as part of contract creation and cannot be called again,

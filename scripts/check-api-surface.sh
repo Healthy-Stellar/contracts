@@ -74,6 +74,32 @@ list_contract_files() {
   fi
 }
 
+# Every contract that stores an admin (`DataKey::Admin` in a non-test source) must
+# expose `accept_admin`, so a lost or compromised admin key can be rotated (issue #1237).
+# `pub fn accept_admin` also matches `accept_admin_rotation`. Checked against the working tree.
+check_admin_rotation() {
+  local crate_dir src non_test missing=""
+  for crate_dir in "${CONTRACTS_DIR}"/*/; do
+    crate_dir="${crate_dir%/}"
+    src="${crate_dir}/src"
+    [ -d "$src" ] || continue
+    non_test="$(grep -rl --include='*.rs' 'DataKey::Admin' "$src" 2>/dev/null \
+      | grep -v '/[^/]*test[^/]*\.rs$' || true)"
+    [ -z "$non_test" ] && continue
+    if ! grep -rqE --include='*.rs' 'pub fn accept_admin' "$src"; then
+      missing="${missing}  - ${crate_dir}\n"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    echo "error: contracts storing an admin must expose accept_admin (admin rotation):" >&2
+    printf '%b' "$missing" >&2
+    return 1
+  fi
+  echo "Admin rotation OK: every contract storing an admin exposes accept_admin."
+}
+
+check_admin_rotation || exit 1
+
 BASE_SURFACE="$(extract_surface "$BASE_REF" | sort -u)"
 HEAD_SURFACE="$(extract_surface "$HEAD_REF" | sort -u)"
 

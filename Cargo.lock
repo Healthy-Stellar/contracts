@@ -16,6 +16,7 @@ name = "access-control"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "shared",
  "soroban-sdk",
  "ttl-config",
 ]
@@ -55,6 +56,7 @@ dependencies = [
 name = "allergy-tracking"
 version = "0.1.0"
 dependencies = [
+ "shared",
  "soroban-sdk",
 ]
 
@@ -682,6 +684,7 @@ dependencies = [
 name = "emergency-medical-info"
 version = "0.0.0"
 dependencies = [
+ "shared",
  "soroban-sdk",
  "ttl-config",
 ]
@@ -903,6 +906,7 @@ dependencies = [
 name = "healthcare-credentialing"
 version = "0.0.0"
 dependencies = [
+ "shared",
  "soroban-sdk",
  "ttl-config",
 ]
@@ -2127,6 +2131,7 @@ dependencies = [
 name = "telemedicine"
 version = "0.1.0"
 dependencies = [
+ "shared",
  "soroban-sdk",
  "ttl-config",
 ]
@@ -2608,6 +2613,7 @@ dependencies = [
 name = "zk-eligibility-verifier"
 version = "0.0.0"
 dependencies = [
+ "shared",
  "soroban-sdk",
 ]
 

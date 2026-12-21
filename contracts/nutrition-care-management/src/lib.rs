@@ -52,6 +52,23 @@ pub struct NutritionCareContract;
 
 #[contractimpl]
 impl NutritionCareContract {
+    /// Propose transferring the contraindication admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::ContraindicationAdmin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::ContraindicationAdmin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::ContraindicationAdmin), &admin)
+    }
+
     // ------------------------------------------------------------------
     // 1. conduct_nutrition_assessment
     // ------------------------------------------------------------------

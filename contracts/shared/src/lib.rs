@@ -27,6 +27,7 @@
 //! for integrity verification.
 
 pub mod access_grant;
+pub mod admin;
 pub mod actor_verification;
 pub mod counters;
 #[cfg(test)]
