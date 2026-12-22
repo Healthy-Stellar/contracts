@@ -13,6 +13,19 @@ fn setup(env: &Env) -> (LiquidityPoolContractClient, Address, Address, Address) 
 }
 
 #[test]
+fn test_constructor_rejects_identical_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token_a = env.register_stellar_asset_contract(admin.clone());
+    let res = env.try_register(
+        LiquidityPoolContract,
+        (&admin, &token_a, &token_a),
+    );
+    assert!(res.is_err());
+}
+
+#[test]
 fn test_initialize() {
     let env = Env::default();
     env.mock_all_auths();
@@ -132,6 +145,28 @@ fn test_swap() {
 }
 
 #[test]
+fn test_swap_both_directions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, token_a, token_b) = setup(&env);
+    let provider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_a).mint(&provider, &100_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&provider, &100_000);
+    let deadline = env.ledger().timestamp() + 1000;
+    client.add_liquidity(&provider, &100_000, &100_000, &1, &deadline);
+
+    let trader = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_a).mint(&trader, &10_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&trader, &10_000);
+
+    let out_a_to_b = client.swap(&trader, &10_000, &1, &true, &deadline);
+    assert!(out_a_to_b > 0);
+
+    let out_b_to_a = client.swap(&trader, &10_000, &1, &false, &deadline);
+    assert!(out_b_to_a > 0);
+}
+
+#[test]
 fn test_swap_slippage_protection() {
     let env = Env::default();
     env.mock_all_auths();
@@ -186,6 +221,23 @@ fn test_remove_liquidity_with_slippage_and_deadline() {
 
     // Deadline exceeded: advance ledger timestamp past deadline
     env.ledger().set_timestamp(2000);
-    let res_dead = client.try_remove_liquidity(&provider, &1
+    let res_dead = client.try_remove_liquidity(&provider, &1000, &1, &1, &1500);
+    assert_eq!(res_dead, Err(Ok(Error::DeadlineExceeded)));
+}
 
-/* … truncated 1702 chars — edit only what you need near the top … */
+#[test]
+fn test_remove_liquidity_while_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, token_a, token_b) = setup(&env);
+    let provider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_a).mint(&provider, &50_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&provider, &50_000);
+    let deadline = env.ledger().timestamp() + 1000;
+    client.add_liquidity(&provider, &50_000, &50_000, &1, &deadline);
+
+    client.pause(&admin);
+
+    let (out_a, out_b) = client.remove_liquidity(&provider, &1000, &1, &1, &deadline);
+    assert!(out_a > 0 && out_b > 0);
+}
