@@ -152,6 +152,7 @@ impl TelemedicineContract {
             session_start: None,
             session_end: None,
             patient_location: String::from_str(&env, ""),
+            location_confirmed: false,
             consent_documented: consent_obtained,
             recording_consent: Some(recording_consent),
         };
@@ -221,12 +222,50 @@ impl TelemedicineContract {
         Ok(())
     }
 
+    /// Patient attests their own location for a scheduled visit. The location
+    /// is only trusted for licensure checks once the patient has signed it here.
+    pub fn confirm_patient_location(
+        env: Env,
+        visit_id: u64,
+        patient: Address,
+        state: String,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        patient.require_auth();
+
+        let visit_key = DataKey::VirtualVisit(visit_id);
+        extend_critical_ttl_if_exists(&env, &visit_key);
+        let mut visit: VirtualVisit = env
+            .storage()
+            .persistent()
+            .get(&visit_key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::VisitNotFound));
+
+        if visit.patient_id != patient {
+            panic_with_error!(&env, Error::NotAuthorized);
+        }
+
+        if visit.status != VisitStatus::Scheduled {
+            panic_with_error!(&env, Error::InvalidStatusTransition);
+        }
+
+        visit.patient_location = state.clone();
+        visit.location_confirmed = true;
+
+        env.storage().persistent().set(&visit_key, &visit);
+        extend_critical_ttl(&env, &visit_key);
+        env.events().publish(
+            (Symbol::new(&env, "patient_location_confirmed"), visit_id),
+            state,
+        );
+
+        Ok(())
+    }
+
     pub fn start_virtual_session(
         env: Env,
         visit_id: u64,
         provider_id: Address,
-        session_start_time: u64,
-        patient_location_state: String,
         provider_state: String,
     ) -> Result<(), Error> {
         provider_id.require_auth();
@@ -250,21 +289,27 @@ impl TelemedicineContract {
             panic_with_error!(&env, Error::InvalidStatusTransition);
         }
 
+        // Only the patient-attested location counts for eligibility.
+        if !visit.location_confirmed {
+            return Err(Error::PatientLocationNotConfirmed);
+        }
+
         // Enforce eligibility before allowing session start.
         let eligibility = Self::verify_telemedicine_eligibility(
             env.clone(),
             visit.patient_id.clone(),
             provider_id.clone(),
-            patient_location_state.clone(),
+            visit.patient_location.clone(),
             provider_state,
         )?;
         if !eligibility.is_eligible {
             return Err(Error::IneligibleLocation);
         }
 
+        // Session timing comes from the ledger, never from the caller.
+        let now = env.ledger().timestamp();
         visit.status = VisitStatus::InProgress;
-        visit.session_start = Some(session_start_time);
-        visit.patient_location = patient_location_state;
+        visit.session_start = Some(now);
 
         env.storage().persistent().set(&visit_key, &visit);
         extend_critical_ttl(&env, &visit_key);
@@ -272,7 +317,7 @@ impl TelemedicineContract {
         let session = SessionRecord {
             visit_id,
             caller: provider_id.clone(),
-            expires_at: session_start_time + SESSION_TTL_SECONDS,
+            expires_at: now.saturating_add(SESSION_TTL_SECONDS),
             used: false,
         };
         let session_key = DataKey::Session(visit_id);
@@ -354,8 +399,6 @@ impl TelemedicineContract {
         env: Env,
         visit_id: u64,
         provider_id: Address,
-        session_end_time: u64,
-        session_duration: u32,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
@@ -376,8 +419,16 @@ impl TelemedicineContract {
             panic_with_error!(&env, Error::InvalidStatusTransition);
         }
 
+        // End time and duration are derived on-chain from the ledger, so billing
+        // time-based codes cannot be self-reported by the provider.
+        let now = env.ledger().timestamp();
+        let started_at = visit
+            .session_start
+            .unwrap_or_else(|| panic_with_error!(&env, Error::InvalidStatusTransition));
+        let session_duration = now.saturating_sub(started_at);
+
         visit.status = VisitStatus::Completed;
-        visit.session_end = Some(session_end_time);
+        visit.session_end = Some(now);
 
         env.storage().persistent().set(&visit_key, &visit);
         extend_critical_ttl(&env, &visit_key);
