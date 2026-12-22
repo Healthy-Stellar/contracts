@@ -37,6 +37,7 @@ pub enum Error {
     InvalidClaimStatus = 16,
     EncryptionError = 17,
     Paused = 18,
+    DuplicatePayment = 19,
 }
 
 // ============================================================================
@@ -58,10 +59,19 @@ pub enum RecordType {
 pub enum RecordStatus {
     Pending,
     Processing,
+    PartiallyPaid,
     Completed,
     Failed,
     Cancelled,
     Disputed,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClaimStatus {
+    Pending,
+    Approved,
+    Denied,
 }
 
 #[contracttype]
@@ -84,6 +94,7 @@ pub struct FinancialRecord {
     pub amount: i128,
     pub currency: Symbol,
     pub status: RecordStatus,
+    pub amount_paid: i128,
     pub description: String,
     pub created_at: u64,
     pub updated_at: u64,
@@ -111,7 +122,7 @@ pub struct InsuranceClaim {
     pub provider_id: Address,
     pub claim_amount: i128,
     pub approved_amount: i128,
-    pub status: RecordStatus,
+    pub status: ClaimStatus,
     pub submitted_at: u64,
     pub processed_at: Option<u64>,
 }
@@ -150,6 +161,9 @@ pub enum DataKey {
     Claim(u64),
     PatientRecords(Address),
     AccessGrant(Address, Address),
+    PaymentRef(BytesN<32>),
+    Provider(Address),
+    RecordClaimed(u64),
 }
 
 // ============================================================================
@@ -218,6 +232,7 @@ impl FinancialRecordsContract {
             amount,
             currency,
             status: RecordStatus::Pending,
+            amount_paid: 0,
             description,
             created_at: now,
             updated_at: now,
@@ -259,13 +274,18 @@ impl FinancialRecordsContract {
         Ok(record)
     }
 
-    /// Update the status of a financial record.
+    /// Update the status of a financial record (admin only).
+    ///
+    /// `Completed` and `PartiallyPaid` are derived from payments and cannot be
+    /// set directly. Terminal records cannot be changed, and a record with
+    /// payments cannot be cancelled since there is no refund path.
     pub fn update_record_status(
         env: Env,
         record_id: u64,
         status: RecordStatus,
     ) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
+        Self::require_admin(&env)?;
 
         let record_key = DataKey::Record(record_id);
         let mut record: FinancialRecord = env
@@ -275,7 +295,13 @@ impl FinancialRecordsContract {
             .ok_or(Error::RecordNotFound)?;
         extend_critical_ttl(&env, &record_key);
 
-        record.patient_id.require_auth();
+        if matches!(status, RecordStatus::Completed | RecordStatus::PartiallyPaid)
+            || Self::is_terminal(&record.status)
+            || (status == RecordStatus::Cancelled && record.amount_paid > 0)
+        {
+            return Err(Error::InvalidStatus);
+        }
+
         record.status = status;
         record.updated_at = env.ledger().timestamp();
 
@@ -283,6 +309,37 @@ impl FinancialRecordsContract {
             .persistent()
             .set(&record_key, &record);
         extend_critical_ttl(&env, &record_key);
+
+        env.events()
+            .publish((symbol_short!("rec_upd"),), record_id);
+
+        Ok(())
+    }
+
+    /// Cancel an unpaid record (patient only). Only `Pending` records can be cancelled.
+    pub fn request_cancel(env: Env, patient_id: Address, record_id: u64) -> Result<(), Error> {
+        Self::require_not_paused(&env)?;
+        patient_id.require_auth();
+
+        let mut record: FinancialRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Record(record_id))
+            .ok_or(Error::RecordNotFound)?;
+
+        if record.patient_id != patient_id {
+            return Err(Error::Unauthorized);
+        }
+        if record.status != RecordStatus::Pending {
+            return Err(Error::InvalidStatus);
+        }
+
+        record.status = RecordStatus::Cancelled;
+        record.updated_at = env.ledger().timestamp();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Record(record_id), &record);
 
         env.events()
             .publish((symbol_short!("rec_upd"),), record_id);
@@ -314,6 +371,28 @@ impl FinancialRecordsContract {
             .ok_or(Error::RecordNotFound)?;
         extend_critical_ttl(&env, &record_key);
 
+        if payer != record.patient_id
+            && !Self::has_access(env.clone(), record.patient_id.clone(), payer.clone())
+        {
+            return Err(Error::AccessDenied);
+        }
+
+        if !matches!(
+            record.status,
+            RecordStatus::Pending | RecordStatus::Processing | RecordStatus::PartiallyPaid
+        ) {
+            return Err(Error::InvalidStatus);
+        }
+
+        if amount > record.amount - record.amount_paid {
+            return Err(Error::InvalidAmount);
+        }
+
+        let ref_key = DataKey::PaymentRef(transaction_ref.clone());
+        if env.storage().persistent().has(&ref_key) {
+            return Err(Error::DuplicatePayment);
+        }
+
         let mut counter: u64 = env
             .storage()
             .instance()
@@ -338,7 +417,12 @@ impl FinancialRecordsContract {
         extend_critical_ttl(&env, &payment_key);
         env.storage().instance().set(&DataKey::PaymentCounter, &counter);
 
-        record.status = RecordStatus::Completed;
+        record.amount_paid += amount;
+        record.status = if record.amount_paid == record.amount {
+            RecordStatus::Completed
+        } else {
+            RecordStatus::PartiallyPaid
+        };
         record.updated_at = env.ledger().timestamp();
         env.storage()
             .persistent()
@@ -351,7 +435,23 @@ impl FinancialRecordsContract {
         Ok(counter)
     }
 
-    /// Submit an insurance claim for a record.
+    /// Register a provider allowed to submit insurance claims (admin only).
+    pub fn register_provider(env: Env, provider_id: Address) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Provider(provider_id.clone()), &true);
+
+        env.events()
+            .publish((symbol_short!("prv_reg"),), provider_id);
+
+        Ok(())
+    }
+
+    /// Submit an insurance claim for a record (registered provider only).
+    ///
+    /// Total claimed against a record cannot exceed the record amount.
     pub fn submit_claim(
         env: Env,
         record_id: u64,
@@ -359,6 +459,16 @@ impl FinancialRecordsContract {
         claim_amount: i128,
     ) -> Result<u64, Error> {
         Self::require_not_paused(&env)?;
+        provider_id.require_auth();
+
+        if !env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::Provider(provider_id.clone()))
+            .unwrap_or(false)
+        {
+            return Err(Error::Unauthorized);
+        }
 
         if claim_amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -372,7 +482,18 @@ impl FinancialRecordsContract {
             .ok_or(Error::RecordNotFound)?;
         extend_critical_ttl(&env, &record_key);
 
-        record.patient_id.require_auth();
+        let claimed_key = DataKey::RecordClaimed(record_id);
+        let already_claimed: i128 = env
+            .storage()
+            .persistent()
+            .get(&claimed_key)
+            .unwrap_or(0);
+        if claim_amount > record.amount - already_claimed {
+            return Err(Error::InvalidAmount);
+        }
+        env.storage()
+            .persistent()
+            .set(&claimed_key, &(already_claimed + claim_amount));
 
         let mut counter: u64 = env
             .storage()
@@ -388,7 +509,7 @@ impl FinancialRecordsContract {
             provider_id,
             claim_amount,
             approved_amount: 0,
-            status: RecordStatus::Pending,
+            status: ClaimStatus::Pending,
             submitted_at: env.ledger().timestamp(),
             processed_at: None,
         };
@@ -406,12 +527,15 @@ impl FinancialRecordsContract {
         Ok(counter)
     }
 
-    /// Process an insurance claim (admin only).
+    /// Process a pending insurance claim as `Approved` or `Denied` (admin only).
+    ///
+    /// Approved amount must be within `0..=claim_amount`. A denied claim must
+    /// have an approved amount of zero and releases its amount back to the record.
     pub fn process_claim(
         env: Env,
         claim_id: u64,
         approved_amount: i128,
-        status: RecordStatus,
+        status: ClaimStatus,
     ) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
@@ -423,6 +547,33 @@ impl FinancialRecordsContract {
             .get(&claim_key)
             .ok_or(Error::ClaimNotFound)?;
         extend_critical_ttl(&env, &claim_key);
+
+        if claim.status != ClaimStatus::Pending {
+            return Err(Error::InvalidClaimStatus);
+        }
+        let denied = match status {
+            ClaimStatus::Approved => false,
+            ClaimStatus::Denied => true,
+            ClaimStatus::Pending => return Err(Error::InvalidClaimStatus),
+        };
+        if approved_amount < 0 || approved_amount > claim.claim_amount {
+            return Err(Error::InvalidAmount);
+        }
+        if denied && approved_amount != 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        if denied {
+            let claimed_key = DataKey::RecordClaimed(claim.record_id);
+            let already_claimed: i128 = env
+                .storage()
+                .persistent()
+                .get(&claimed_key)
+                .unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&claimed_key, &(already_claimed - claim.claim_amount));
+        }
 
         claim.approved_amount = approved_amount;
         claim.status = status;
@@ -555,6 +706,13 @@ impl FinancialRecordsContract {
             .ok_or(Error::NotInitialized)?;
         config.admin.require_auth();
         Ok(config.admin)
+    }
+
+    fn is_terminal(status: &RecordStatus) -> bool {
+        matches!(
+            status,
+            RecordStatus::Completed | RecordStatus::Cancelled | RecordStatus::Failed
+        )
     }
 
     fn require_not_paused(env: &Env) -> Result<(), Error> {
