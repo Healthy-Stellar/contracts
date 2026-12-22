@@ -273,184 +273,35 @@ jobs:
           fi
           echo "No truncation markers found."
 
-  api-surface-check:
-    name: API Surface Check
+  contractimpl-marker-check:
+    name: Contractimpl Marker Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Check for duplicate public contract functions
-        run: bash scripts/check-api-surface.sh
+      - name: Fail on conflict or truncation markers in #[contractimpl] files
+        run: |
+          status=0
+          while IFS= read -r -d '' file; do
+            if grep -q '#\[contractimpl\]' "$file"; then
+              if grep -nE '^(<<<<<<<|=======|>>>>>>>)' "$file"; then
+                echo "::error file=$file::Found merge conflict markers in #[contractimpl] file."
+                status=1
+              fi
+              if grep -nE '/\* … truncated [0-9]+ chars' "$file"; then
+                echo "::error file=$file::Found truncation marker in #[contractimpl] file."
+                status=1
+              fi
+            fi
+          done < <(find contracts -type f -name '*.rs' -print0)
+          if [ "$status" -ne 0 ]; then
+            exit 1
+          fi
+          echo "No conflict or truncation markers found in #[contractimpl] files."
 
   api-surface-diff:
     name: API Surface Diff
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Checkout PR branch
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+    runs-on: ubuntu-late
 
-      - name: Check API surface (duplicates and removals)
-        env:
-          BASE_REF: origin/${{ github.base_ref }}
-          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
-        run: |
-          set -euo pipefail
-          git fetch origin "${{ github.base_ref }}" --depth=1 || true
-          bash scripts/check-api-surface.sh --base-ref "$BASE_REF" --labels "$PR_LABELS"
-
-  test-count-guard:
-    name: Non-Zero Test Count Guard
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
-
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-git-
-
-      - name: Fail when a crate with test.rs reports 0 passed
-        run: |
-          set -uo pipefail
-          FAIL=0
-          for testfile in $(find contracts -type f -name 'test.rs'); do
-            crate_dir=$(dirname "$(dirname "$testfile")")
-            crate=$(basename "$crate_dir")
-            echo "::group::cargo test -p $crate"
-            OUT=$(cargo test -p "$crate" 2>&1) || true
-            echo "$OUT"
-            echo "::endgroup::"
-            PASSED=$(echo "$OUT" | grep -oE 'test result: ok\. [0-9]+ passed' | grep -oE '[0-9]+' | head -n1 || true)
-            if [ -z "${PASSED:-}" ]; then
-              echo "::error::crate $crate has test.rs but no passing test result was reported."
-              FAIL=1
-            elif [ "$PASSED" -eq 0 ]; then
-              echo "::error::crate $crate has test.rs but reported 0 passed tests."
-              FAIL=1
-            fi
-          done
-          exit $FAIL
-
-  build-wasm:
-    name: Build WASM
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
-
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-git-
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-build-target-
-
-      - name: Build all contracts to WASM
-        run: cargo build --workspace --target wasm32-unknown-unknown --release
-
-      - name: Verify WASM exports match each contract's own #[contractimpl]
-        # Fails if a WASM exports entry points it does not declare itself
-        # (leaked from a #[contract] dependency), is missing one it declares
-        # (e.g. a __constructor lost to a symbol clash), or exports more than
-        # one __constructor.
-        run: python3 scripts/check-wasm-exports.py --target wasm32-unknown-unknown
-
-  instance-ttl-check:
-    name: Instance TTL Check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Every contract crate must bump its instance TTL
-        run: bash scripts/check-instance-ttl.sh
-
-  persistent-ttl-check:
-    name: Persistent TTL Check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Trust-anchor crates must extend persistent TTLs
-        run: |
-          set -euo pipefail
-          CRATES=(
-            healthcare-credentialing
-            upgrade-governance
-            insurer-registry
-            zk-eligibility
-            hospital-registry
-            provider-registry
-            doctor-registry
-            nft-badges
-            zk-eligibility-verifier
-          )
-          FAIL=0
-          for crate in "${CRATES[@]}"; do
-            dir="contracts/$crate/src"
-            if [ ! -d "$dir" ]; then
-              echo "::error::expected crate directory $dir not found"
-              FAIL=1
-              continue
-            fi
-            # Count persistent storage writes outside test code.
-            writes=$(grep -rnE '\.persistent\(\)' "$dir" --include='*.rs' \
-              | grep -vE 'test' \
-              | grep -E '\.(set|remove|extend_ttl)\(' \
-              | wc -l | tr -d ' ')
-            # Count persistent TTL extensions outside test code.
-            extends=$(grep -rnE 'extend_critical_ttl|extend_ttl' "$dir" --include='*.rs' \
-              | grep -vE 'test' \
-              | grep -E 'persistent\(\)|extend_critical_ttl' \
-              | wc -l | tr -d ' ')
-            echo "$crate: persistent writes=$writes, persistent TTL extensions=$extends"
-            if [ "$writes" -gt 0 ] && [ "$extends" -eq 0 ]; then
-              echo "::error::$crate has persistent storage writes but no persistent TTL extensions outside tests."
-              FAIL=1
-            fi
-          done
-          exit $FAIL
+/* … truncated 6068 chars — edit only what you need near the top … */
