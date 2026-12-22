@@ -1517,4 +1517,158 @@ mod consent_scope_tests {
         assert_eq!(analytics_res.len(), 1);
         assert_eq!(analytics_res.get(0).unwrap(), id1);
     }
+
+    /// Issue #1207: persistent clinical records and their patient index pages must
+    /// survive past the default persistent TTL because writes extend the TTL.
+    #[test]
+    fn test_persistent_record_and_index_survive_past_default_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, patient, provider) = setup(&env);
+        let admin = client.get_admin();
+
+        client.grant_consent(&patient, &provider, &full_scope(), &1u64);
+
+        let category = RecordCategory::Lab;
+        let reference = encrypted_ref(&env, 30);
+        let rdesc = Some(String::from_str(&env, "TTL SURVIVAL LAB"));
+        let pol = policy(&env);
+
+        let record_id = client.create_record(
+            &patient,
+            &provider,
+            &reference,
+            &category,
+            &rdesc,
+            &pol,
+            &1u64,
+        );
+
+        // Advance well past the network minimum persistent TTL.
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 1_000_000;
+        });
+
+        // The record itself must still be readable.
+        let record = client.get_record(&patient, &record_id);
+        assert_eq!(record.record_id, record_id);
+        assert_eq!(record.record_description, rdesc);
+
+        // The per-patient index page must still be readable too.
+        let page = client.get_records_by_category(&admin, &category, &0u32);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page.get(0).unwrap(), record_id);
+    }
+}
+
+/// Tests for issue #1215: resumable, budgeted `deregister_patient`.
+#[cfg(test)]
+mod deregister_patient_tests {
+    use crate::{ConsentScope, Error, HealthRecords, HealthRecordsClient, RecordCategory};
+    use shared::privacy::{EncryptedEnvelopeRef, PolicyMetadata};
+    use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String, Symbol};
+
+    fn setup(env: &Env) -> (HealthRecordsClient<'static>, Address, Address) {
+        let mock_pr_id = env.register(crate::test::MockProviderRegistry, ());
+        let admin = Address::generate(env);
+        let contract_id = env.register(HealthRecords, (&admin, &mock_pr_id));
+        let client = HealthRecordsClient::new(env, &contract_id);
+        let patient = Address::generate(env);
+        let provider = Address::generate(env);
+        (client, patient, provider)
+    }
+
+    fn encrypted_ref(env: &Env, seed: u8) -> EncryptedEnvelopeRef {
+        EncryptedEnvelopeRef {
+            content_hash: BytesN::from_array(env, &[seed; 32]),
+            envelope_uri: String::from_str(env, "enc+ipfs://bafyvalidhealthref"),
+            key_version_id: String::from_str(env, "kv:v01"),
+        }
+    }
+
+    fn policy(env: &Env) -> PolicyMetadata {
+        PolicyMetadata {
+            retention_class: Symbol::new(env, "clinical"),
+            access_policy_hash: BytesN::from_array(env, &[7u8; 32]),
+            purpose: Symbol::new(env, "treatment"),
+        }
+    }
+
+    fn full_scope() -> ConsentScope {
+        ConsentScope {
+            can_read: true,
+            can_write: true,
+            can_share: true,
+            expires_at: 0,
+        }
+    }
+
+    #[test]
+    fn test_deregister_rejects_zero_max_items() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, patient, _provider) = setup(&env);
+
+        let result = client.try_deregister_patient(&patient, &1u64, &0u32);
+        assert!(result.is_err(), "max_items == 0 must be rejected");
+    }
+
+    #[test]
+    fn test_deregister_batched_erasure_requires_multiple_calls() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, patient, provider) = setup(&env);
+
+        client.grant_consent(&patient, &provider, &full_scope());
+
+        // Create more records than the per-call budget so erasure must resume.
+        let mut record_ids = soroban_sdk::Vec::new(&env);
+        for seed in 1u8..=6u8 {
+            let id = client.create_record(
+                &patient,
+                &provider,
+                &encrypted_ref(&env, seed),
+                &RecordCategory::Lab,
+                &Some(String::from_str(&env, "LAB")),
+                &policy(&env),
+            );
+            record_ids.push_back(id);
+        }
+
+        let max_items: u32 = 2;
+        let mut nonce: u64 = 1;
+        let mut previous_remaining: Option<u32> = None;
+        let mut calls = 0u32;
+
+        loop {
+            let remaining = client.deregister_patient(&patient, &nonce, &max_items);
+            calls += 1;
+
+            if let Some(prev) = previous_remaining {
+                assert!(
+                    remaining < prev,
+                    "remaining must decrease monotonically: {} -> {}",
+                    prev,
+                    remaining
+                );
+            }
+            previous_remaining = Some(remaining);
+
+            if remaining == 0 {
+                break;
+            }
+
+            assert!(calls < 20, "erasure did not converge");
+            nonce += 1;
+        }
+
+        assert!(calls > 1, "erasure should require multiple budgeted calls");
+
+        // Every record must be unreadable afterwards, even by the patient.
+        for i in 0..record_ids.len() {
+            let id = record_ids.get(i).unwrap();
+            let result = client.try_get_record(&patient, &id);
+            assert!(result.is_err(), "record {} should be unreadable after erasure", id);
+        }
+    }
 }
