@@ -43,7 +43,7 @@ use shared::privacy::{
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, Bytes,
-    BytesN, Env, String, Vec,
+    BytesN, Env, String, Symbol, Vec,
 };
 
 /// Maximum number of records allowed in a single `create_records_batch` call.
@@ -339,10 +339,15 @@ impl HealthRecords {
             .get(&idx_key)
             .unwrap_or(Vec::new(&env));
         if !providers.iter().any(|p| p == provider) {
-            providers.push_back(provider);
+            providers.push_back(provider.clone());
             env.storage().persistent().set(&idx_key, &providers);
             ttl_config::extend_critical_ttl(&env, &idx_key);
         }
+
+        env.events().publish(
+            (Symbol::new(&env, "cons_grant"), patient),
+            provider,
+        );
 
         Ok(())
     }
@@ -377,6 +382,11 @@ impl HealthRecords {
             env.storage().persistent().set(&idx_key, &remaining);
             ttl_config::extend_critical_ttl(&env, &idx_key);
         }
+
+        env.events().publish(
+            (Symbol::new(&env, "cons_revoke"), patient),
+            provider,
+        );
 
         Ok(())
     }
@@ -644,6 +654,11 @@ impl HealthRecords {
         ttl_config::extend_critical_ttl(&env, &record_key);
         index_record_by_category(&env, record_category, record_id);
 
+        env.events().publish(
+            (symbol_short!("rec_new"), record_id),
+            (record.patient.clone(), record.provider.clone()),
+        );
+
         Ok(record_id)
     }
 
@@ -796,6 +811,11 @@ impl HealthRecords {
             index_record_by_category(&env, input.record_category, record_id);
             index_record_by_patient(&env, &input.patient, record_id);
 
+            env.events().publish(
+                (symbol_short!("rec_new"), record_id),
+                (input.patient.clone(), provider.clone()),
+            );
+
             ids.push_back(record_id);
         }
 
@@ -876,7 +896,11 @@ impl HealthRecords {
     ///
     /// - Saves the current record under `DataKey::RecordVersion(record_id, current_version)`.
     /// - Increments `version` by one and stores the updated record under `DataKey::Record(record_id)`.
-    /// - Caller must be the patient or a consented provider.
+    /// - Caller must be the provider who authored the record and still hold active write consent.
+    ///   Other consented providers and the patient are rejected: patients request amendments,
+    ///   they do not overwrite clinician documentation, and an edit must not be attributed to
+    ///   an author who did not write it.
+    /// - Emits `rec_upd` on topic `(record_id)` with data `(new_version, caller)`.
     pub fn update_record(
         env: Env,
         caller: Address,
@@ -887,4 +911,209 @@ impl HealthRecords {
         new_policy: PolicyMetadata,
         caller_nonce: u64,
     ) -> Result<u32, Error> {
-        ttl_config::extend
+        ttl_config::extend_instance_ttl(&env);
+        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
+        validate_encrypted_ref(&new_encrypted_ref).map_err(|_| Error::InvalidEncryptedEnvelope)?;
+        validate_policy_metadata(&new_policy).map_err(|_| Error::InvalidPolicyMetadata)?;
+        caller.require_auth();
+        Self::verify_and_increment_nonce(&env, &caller, caller_nonce)?;
+
+        let mut record: MedicalRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Record(record_id))
+            .ok_or(Error::RecordNotFound)?;
+
+        if is_deregistering(&env, &record.patient) {
+            return Err(Error::Deregistering);
+        }
+
+        if caller != record.provider {
+            return Err(Error::Unauthorized);
+        }
+        match get_active_consent(&env, &record.patient, &caller) {
+            None => return Err(Error::Unauthorized),
+            Some(s) if !s.can_write => return Err(Error::Unauthorized),
+            _ => {}
+        }
+
+        // Archive the current version before overwriting.
+        let version_key = DataKey::RecordVersion(record_id, record.version);
+        env.storage().persistent().set(&version_key, &record);
+
+        let new_version = record.version + 1;
+        let timestamp = env.ledger().timestamp();
+
+        let new_integrity_hash = compute_hash(
+            &env,
+            record_id,
+            &record.patient,
+            &record.provider,
+            &new_encrypted_ref,
+            new_record_category,
+            &new_record_description,
+            timestamp,
+        );
+
+        // When category changes, remove from old index and add to new index.
+        if new_record_category != record.record_category {
+            remove_record_from_category_index(&env, record.record_category, record_id);
+            index_record_by_category(&env, new_record_category, record_id);
+        }
+
+        record.encrypted_ref = new_encrypted_ref;
+        record.record_category = new_record_category;
+        record.record_description = new_record_description;
+        record.policy = new_policy;
+        record.timestamp = timestamp;
+        record.integrity_hash = new_integrity_hash;
+        record.version = new_version;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Record(record_id), &record);
+
+        env.events().publish(
+            (symbol_short!("rec_upd"), record_id),
+            (new_version, caller),
+        );
+
+        Ok(new_version)
+    }
+
+    /// Retrieve a specific historical version of a record.
+    ///
+    /// - Current version: read directly from `DataKey::Record(record_id)`.
+    /// - Prior versions: read from `DataKey::RecordVersion(record_id, version)`.
+    /// - Caller must be the patient or a consented provider.
+    pub fn get_record_version(
+        env: Env,
+        caller: Address,
+        record_id: u64,
+        version: u32,
+    ) -> Result<MedicalRecord, Error> {
+        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
+        caller.require_auth();
+
+        let current: MedicalRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Record(record_id))
+            .ok_or(Error::RecordNotFound)?;
+
+        if caller != current.patient {
+            match get_active_consent(&env, &current.patient, &caller) {
+                None => return Err(Error::Unauthorized),
+                Some(s) if !s.can_read => return Err(Error::Unauthorized),
+                _ => {}
+            }
+        }
+
+        if version == current.version {
+            return Ok(current);
+        }
+
+        env.storage()
+            .persistent()
+            .get(&DataKey::RecordVersion(record_id, version))
+            .ok_or(Error::VersionNotFound)
+    }
+
+    /// Capture an incident for this contract, optionally linking it to a
+    /// cross-contract correlation ID.  Returns the new incident ID.
+    pub fn report_incident(
+        env: Env,
+        reporter: Address,
+        error_code: u32,
+        description: String,
+        correlation_id: Option<BytesN<32>>,
+        reporter_nonce: u64,
+    ) -> Result<u64, Error> {
+        ttl_config::extend_instance_ttl(&env);
+        validate_nonzero_address(&reporter).map_err(|_| Error::InvalidAddress)?;
+        reporter.require_auth();
+        Self::verify_and_increment_nonce(&env, &reporter, reporter_nonce)?;
+        Ok(capture_incident(
+            &env,
+            IncidentSeverity::High,
+            String::from_str(&env, "health-records"),
+            error_code,
+            description,
+            reporter,
+            correlation_id,
+        ))
+    }
+
+    /// Return all incident IDs that share the given correlation ID.
+    pub fn get_incidents_by_correlation_id(
+        env: Env,
+        correlation_id: BytesN<32>,
+    ) -> Vec<u64> {
+        shared_get_by_corr(&env, correlation_id)
+    }
+
+    /// #1120: approximate number of ledger entries still to delete for
+    /// `patient`. Always at least 1 while deregistration is incomplete.
+    fn remaining_items(env: &Env, patient: &Address) -> u32 {
+        let providers: u32 = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Address>>(&DataKey::PatientProviders(patient.clone()))
+            .map(|p| p.len())
+            .unwrap_or(0);
+        let count: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PatientRecordCount(patient.clone()))
+            .unwrap_or(0);
+        let cursor: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DeregisterCursor(patient.clone()))
+            .unwrap_or(0);
+        let records_left = u32::try_from(count.saturating_sub(cursor)).unwrap_or(u32::MAX);
+        let pages = u32::try_from(count.div_ceil(PATIENT_RECORDS_PAGE_SIZE as u64))
+            .unwrap_or(u32::MAX);
+        // 2 deletions per remaining record (versions not counted) + consents + pages.
+        records_left
+            .saturating_mul(2)
+            .saturating_add(providers)
+            .saturating_add(pages)
+            .max(1)
+    }
+
+    /// Verify and increment caller's nonce for cross-contract call protection.
+    /// Returns an error if the provided nonce is <= the last successful nonce.
+    fn verify_and_increment_nonce(
+        env: &Env,
+        caller: &Address,
+        provided_nonce: u64,
+    ) -> Result<(), Error> {
+        let nonce_key = DataKey::CallerNonce(caller.clone());
+        let last_nonce: u64 = env
+            .storage()
+            .persistent()
+            .get(&nonce_key)
+            .unwrap_or(0);
+
+        // Reject if provided nonce is not strictly greater than last successful nonce
+        if provided_nonce <= last_nonce {
+            return Err(Error::StaleNonce);
+        }
+
+        // Update nonce to prevent replay
+        env.storage().persistent().set(&nonce_key, &provided_nonce);
+        Ok(())
+    }
+
+    /// Get the current nonce for a caller.
+    pub fn get_caller_nonce(env: Env, caller: Address) -> u64 {
+        let nonce_key = DataKey::CallerNonce(caller);
+        env.storage().persistent().get(&nonce_key).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod test;
+#[cfg(test)]
+mod cid_fuzz_tests;
