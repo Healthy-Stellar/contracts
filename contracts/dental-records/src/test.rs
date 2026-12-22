@@ -23,6 +23,16 @@ fn sample_cid(env: &Env) -> String {
     String::from_str(env, "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
 }
 
+fn sample_cids(env: &Env) -> Vec<String> {
+    let mut cids = Vec::new(env);
+    cids.push_back(sample_cid(env));
+    cids
+}
+
+fn sample_findings_hash(env: &Env) -> BytesN<32> {
+    BytesN::from_array(env, &[7u8; 32])
+}
+
 #[test]
 fn test_create_dental_chart() {
     let (env, client) = setup();
@@ -401,15 +411,16 @@ fn test_add_radiograph() {
     );
 
     let radiograph_id = client.add_radiograph(
-        &chart_id,
+        &patient,
         &dentist,
         &Symbol::new(&env, "bitewing"),
         &1_700_000_000,
-        &sample_cid(&env),
-        &None,
+        &sample_cids(&env),
+        &sample_findings_hash(&env),
     );
 
     assert_eq!(radiograph_id, 1);
+    let _ = chart_id;
 }
 
 #[test]
@@ -426,19 +437,22 @@ fn test_get_radiograph() {
     );
 
     let radiograph_id = client.add_radiograph(
-        &chart_id,
+        &patient,
         &dentist,
         &Symbol::new(&env, "bitewing"),
         &1_700_000_000,
-        &sample_cid(&env),
-        &None,
+        &sample_cids(&env),
+        &sample_findings_hash(&env),
     );
 
-    let radiograph = client.get_radiograph(&radiograph_id);
+    let radiograph = client.get_radiograph(&patient, &radiograph_id);
     assert_eq!(radiograph.id, radiograph_id);
     assert_eq!(radiograph.dentist_id, dentist);
     assert_eq!(radiograph.radiograph_type, Symbol::new(&env, "bitewing"));
     assert_eq!(radiograph.taken_date, 1_700_000_000);
+    assert_eq!(radiograph.image_cids, sample_cids(&env));
+    assert_eq!(radiograph.findings_hash, sample_findings_hash(&env));
+    let _ = chart_id;
 }
 
 #[test]
@@ -456,15 +470,16 @@ fn test_add_radiograph_unauthorized_dentist() {
     );
 
     let result = client.try_add_radiograph(
-        &chart_id,
+        &patient,
         &other_dentist,
         &Symbol::new(&env, "bitewing"),
         &1_700_000_000,
-        &sample_cid(&env),
-        &None,
+        &sample_cids(&env),
+        &sample_findings_hash(&env),
     );
 
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    let _ = chart_id;
 }
 
 #[test]
@@ -482,14 +497,81 @@ fn test_get_radiograph_unauthorized_read() {
     );
 
     let radiograph_id = client.add_radiograph(
-        &chart_id,
+        &patient,
         &dentist,
         &Symbol::new(&env, "bitewing"),
         &1_700_000_000,
-        &sample_cid(&env),
-        &None,
+        &sample_cids(&env),
+        &sample_findings_hash(&env),
     );
 
-    let result = client.try_get_radiograph(&radiograph_id, &stranger);
+    let result = client.try_get_radiograph(&stranger, &radiograph_id);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    let _ = chart_id;
+}
+
+#[test]
+fn test_add_radiograph_rejects_invalid_cid() {
+    let (env, client) = setup();
+    let patient = Address::generate(&env);
+    let dentist = Address::generate(&env);
+
+    let chart_id = client.create_dental_chart(
+        &patient,
+        &dentist,
+        &1_700_000_000,
+        &Symbol::new(&env, "fdi"),
+    );
+
+    let mut bad_cids = Vec::new(&env);
+    bad_cids.push_back(String::from_str(&env, "not-a-valid-cid"));
+
+    let result = client.try_add_radiograph(
+        &patient,
+        &dentist,
+        &Symbol::new(&env, "bitewing"),
+        &1_700_000_000,
+        &bad_cids,
+        &sample_findings_hash(&env),
+    );
+
+    assert_eq!(result, Err(Ok(Error::InvalidCid)));
+    let _ = chart_id;
+}
+
+#[test]
+fn test_add_radiograph_index_full() {
+    let (env, client) = setup();
+    let patient = Address::generate(&env);
+    let dentist = Address::generate(&env);
+
+    let chart_id = client.create_dental_chart(
+        &patient,
+        &dentist,
+        &1_700_000_000,
+        &Symbol::new(&env, "fdi"),
+    );
+
+    for _ in 0..MAX_RADIOGRAPHS_PER_PATIENT {
+        client.add_radiograph(
+            &patient,
+            &dentist,
+            &Symbol::new(&env, "bitewing"),
+            &1_700_000_000,
+            &sample_cids(&env),
+            &sample_findings_hash(&env),
+        );
+    }
+
+    let result = client.try_add_radiograph(
+        &patient,
+        &dentist,
+        &Symbol::new(&env, "bitewing"),
+        &1_700_000_000,
+        &sample_cids(&env),
+        &sample_findings_hash(&env),
+    );
+
+    assert_eq!(result, Err(Ok(Error::IndexFull)));
+    let _ = chart_id;
 }

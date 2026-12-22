@@ -241,13 +241,15 @@ impl MentalHealthContract {
         };
 
         // Check enhanced privacy flag for de-identification
+        let privacy_flag_key = DataKey::PrivacyFlag(
+            patient_id.clone(),
+            Symbol::new(env, "crisis_escalation"),
+        );
+        ttl_config::extend_critical_ttl_if_exists(env, &privacy_flag_key);
         let privacy_flagged: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::PrivacyFlag(
-                patient_id.clone(),
-                Symbol::new(env, "crisis_escalation"),
-            ))
+            .get(&privacy_flag_key)
             .unwrap_or(false);
 
         // If not de-identified, validate explicit consent before disclosing identity
@@ -281,10 +283,9 @@ impl MentalHealthContract {
                 env.deployer().with_current_contract(salt).deployed_address();
 
             // Register the mapping so authorized resolvers can reverse it
-            env.storage().persistent().set(
-                &DataKey::PseudonymMapping(pseudonym_address.clone()),
-                patient_id,
-            );
+            let mapping_key = DataKey::PseudonymMapping(pseudonym_address.clone());
+            env.storage().persistent().set(&mapping_key, patient_id);
+            ttl_config::extend_critical_ttl(env, &mapping_key);
 
             pseudonym_address
         } else {
@@ -318,6 +319,7 @@ impl MentalHealthContract {
         provider_id: &Address,
     ) -> Result<(), Error> {
         let consent_key = DataKey::Consent(patient_id.clone(), data_type, provider_id.clone());
+        ttl_config::extend_critical_ttl_if_exists(env, &consent_key);
         let consent: Option<ConsentRecord> = env.storage().persistent().get(&consent_key);
 
         match consent {
@@ -357,10 +359,9 @@ impl MentalHealthContract {
             consent_expires_at,
         };
 
-        env.storage().persistent().set(
-            &DataKey::Consent(patient_id.clone(), data_type.clone(), provider_id),
-            &consent,
-        );
+        let consent_key = DataKey::Consent(patient_id.clone(), data_type.clone(), provider_id);
+        env.storage().persistent().set(&consent_key, &consent);
+        ttl_config::extend_critical_ttl(&env, &consent_key);
 
         env.events().publish(
             (Symbol::new(&env, "consent_granted"), data_type),
@@ -441,9 +442,11 @@ impl MentalHealthContract {
             diagnosis_codes: vec![&env],
         };
 
+        let assessment_key = DataKey::Assessment(count);
         env.storage()
             .persistent()
-            .set(&DataKey::Assessment(count), &assessment);
+            .set(&assessment_key, &assessment);
+        ttl_config::extend_critical_ttl(&env, &assessment_key);
         env.storage()
             .instance()
             .set(&DataKey::AssessmentCounter, &count);
@@ -466,10 +469,12 @@ impl MentalHealthContract {
             return Err(Error::InvalidScore);
         }
 
+        let assessment_key = DataKey::Assessment(assessment_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &assessment_key);
         let mut assessment: MentalHealthAssessment = env
             .storage()
             .persistent()
-            .get(&DataKey::Assessment(assessment_id))
+            .get(&assessment_key)
             .ok_or(Error::NotFound)?;
 
         // Validate explicit consent for recording the PHQ-9 score
@@ -483,7 +488,8 @@ impl MentalHealthContract {
         assessment.phq9_score = Some(total_score);
         env.storage()
             .persistent()
-            .set(&DataKey::Assessment(assessment_id), &assessment);
+            .set(&assessment_key, &assessment);
+        ttl_config::extend_critical_ttl(&env, &assessment_key);
 
         Ok(())
     }
@@ -503,10 +509,12 @@ impl MentalHealthContract {
             return Err(Error::InvalidScore);
         }
 
+        let assessment_key = DataKey::Assessment(assessment_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &assessment_key);
         let mut assessment: MentalHealthAssessment = env
             .storage()
             .persistent()
-            .get(&DataKey::Assessment(assessment_id))
+            .get(&assessment_key)
             .ok_or(Error::NotFound)?;
 
         // Validate explicit consent for recording the GAD-7 score
@@ -520,7 +528,8 @@ impl MentalHealthContract {
         assessment.gad7_score = Some(total_score);
         env.storage()
             .persistent()
-            .set(&DataKey::Assessment(assessment_id), &assessment);
+            .set(&assessment_key, &assessment);
+        ttl_config::extend_critical_ttl(&env, &assessment_key);
 
         Ok(())
     }
@@ -537,10 +546,12 @@ impl MentalHealthContract {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
 
+        let assessment_key = DataKey::Assessment(assessment_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &assessment_key);
         let assessment: MentalHealthAssessment = env
             .storage()
             .persistent()
-            .get(&DataKey::Assessment(assessment_id))
+            .get(&assessment_key)
             .ok_or(Error::NotFound)?;
 
         // Validate explicit consent for suicide risk assessment
@@ -555,7 +566,8 @@ impl MentalHealthContract {
         updated_assessment.suicide_risk_level = Some(risk_level.clone());
         env.storage()
             .persistent()
-            .set(&DataKey::Assessment(assessment_id), &updated_assessment);
+            .set(&assessment_key, &updated_assessment);
+        ttl_config::extend_critical_ttl(&env, &assessment_key);
 
         // Escalate to emergency-medical-info if risk is high
         if risk_level == Symbol::new(&env, "high") {
@@ -613,9 +625,9 @@ impl MentalHealthContract {
             plan_hash,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::SafetyPlan(count), &plan);
+        let plan_key = DataKey::SafetyPlan(count);
+        env.storage().persistent().set(&plan_key, &plan);
+        ttl_config::extend_critical_ttl(&env, &plan_key);
         env.storage().instance().set(&DataKey::PlanCounter, &count);
 
         // Escalate to emergency-medical-info after safety plan creation
@@ -672,9 +684,9 @@ impl MentalHealthContract {
             review_date,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::TreatmentPlan(count), &plan);
+        let plan_key = DataKey::TreatmentPlan(count);
+        env.storage().persistent().set(&plan_key, &plan);
+        ttl_config::extend_critical_ttl(&env, &plan_key);
         env.storage().instance().set(&DataKey::PlanCounter, &count);
 
         Ok(count)
@@ -691,10 +703,12 @@ impl MentalHealthContract {
         homework_assigned: Option<String>,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
+        let plan_key = DataKey::TreatmentPlan(treatment_plan_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &plan_key);
         let plan: TreatmentPlan = env
             .storage()
             .persistent()
-            .get(&DataKey::TreatmentPlan(treatment_plan_id))
+            .get(&plan_key)
             .ok_or(Error::NotFound)?;
 
         plan.provider_id.require_auth();
@@ -724,20 +738,21 @@ impl MentalHealthContract {
             homework_assigned,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Session(treatment_plan_id, count), &session);
+        let session_key = DataKey::Session(treatment_plan_id, count);
+        env.storage().persistent().set(&session_key, &session);
+        ttl_config::extend_critical_ttl(&env, &session_key);
 
         // Append session ID to per-day list for deduplication / enumeration
+        let day_key = DataKey::SessionDay(treatment_plan_id, session_date);
+        ttl_config::extend_critical_ttl_if_exists(&env, &day_key);
         let mut day_list: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::SessionDay(treatment_plan_id, session_date))
+            .get(&day_key)
             .unwrap_or(Vec::new(&env));
         day_list.push_back(count);
-        env.storage()
-            .persistent()
-            .set(&DataKey::SessionDay(treatment_plan_id, session_date), &day_list);
+        env.storage().persistent().set(&day_key, &day_list);
+        ttl_config::extend_critical_ttl(&env, &day_key);
 
         env.storage()
             .instance()
@@ -786,21 +801,25 @@ impl MentalHealthContract {
             measurement_tool,
         };
 
-        env.storage().persistent().set(
-            &DataKey::Symptom(count),
-            &symp,
-        );
+        let symptom_key = DataKey::Symptom(count);
+        env.storage().persistent().set(&symptom_key, &symp);
+        ttl_config::extend_critical_ttl(&env, &symptom_key);
 
         // Append symptom ID to per-day list
+        let day_key = DataKey::SymptomDay(
+            patient_id.clone(),
+            symptom_type.clone(),
+            measurement_date,
+        );
+        ttl_config::extend_critical_ttl_if_exists(&env, &day_key);
         let mut day_list: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::SymptomDay(patient_id.clone(), symptom_type.clone(), measurement_date))
+            .get(&day_key)
             .unwrap_or(Vec::new(&env));
         day_list.push_back(count);
-        env.storage()
-            .persistent()
-            .set(&DataKey::SymptomDay(patient_id.clone(), symptom_type.clone(), measurement_date), &day_list);
+        env.storage().persistent().set(&day_key, &day_list);
+        ttl_config::extend_critical_ttl(&env, &day_key);
 
         env.storage()
             .instance()
@@ -851,9 +870,9 @@ impl MentalHealthContract {
             discharge_date,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Hospitalization(count), &hosp);
+        let hosp_key = DataKey::Hospitalization(count);
+        env.storage().persistent().set(&hosp_key, &hosp);
+        ttl_config::extend_critical_ttl(&env, &hosp_key);
         env.storage()
             .instance()
             .set(&DataKey::HospitalizationCounter, &count);
@@ -894,9 +913,9 @@ impl MentalHealthContract {
             screening_date,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Screening(count), &screen);
+        let screening_key = DataKey::Screening(count);
+        env.storage().persistent().set(&screening_key, &screen);
+        ttl_config::extend_critical_ttl(&env, &screening_key);
         env.storage()
             .instance()
             .set(&DataKey::ScreeningCounter, &count);
@@ -912,10 +931,12 @@ impl MentalHealthContract {
         _functional_improvement: bool,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
+        let plan_key = DataKey::TreatmentPlan(treatment_plan_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &plan_key);
         let plan: TreatmentPlan = env
             .storage()
             .persistent()
-            .get(&DataKey::TreatmentPlan(treatment_plan_id))
+            .get(&plan_key)
             .ok_or(Error::NotFound)?;
 
         plan.provider_id.require_auth();
@@ -935,21 +956,23 @@ impl MentalHealthContract {
             .unwrap_or(0);
         count += 1;
 
-        env.storage().persistent().set(
-            &DataKey::Outcomes(treatment_plan_id, count),
-            &outcome_measures,
-        );
+        let outcomes_key = DataKey::Outcomes(treatment_plan_id, count);
+        env.storage()
+            .persistent()
+            .set(&outcomes_key, &outcome_measures);
+        ttl_config::extend_critical_ttl(&env, &outcomes_key);
 
         // Append to per-day list
+        let day_key = DataKey::OutcomeDay(treatment_plan_id, measurement_date);
+        ttl_config::extend_critical_ttl_if_exists(&env, &day_key);
         let mut day_list: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::OutcomeDay(treatment_plan_id, measurement_date))
+            .get(&day_key)
             .unwrap_or(Vec::new(&env));
         day_list.push_back(count);
-        env.storage()
-            .persistent()
-            .set(&DataKey::OutcomeDay(treatment_plan_id, measurement_date), &day_list);
+        env.storage().persistent().set(&day_key, &day_list);
+        ttl_config::extend_critical_ttl(&env, &day_key);
 
         env.storage()
             .instance()
@@ -971,10 +994,11 @@ impl MentalHealthContract {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         patient_id.require_auth();
-        env.storage().persistent().set(
-            &DataKey::PrivacyFlag(patient_id, record_type),
-            &requires_explicit_consent,
-        );
+        let flag_key = DataKey::PrivacyFlag(patient_id, record_type);
+        env.storage()
+            .persistent()
+            .set(&flag_key, &requires_explicit_consent);
+        ttl_config::extend_critical_ttl(&env, &flag_key);
         Ok(())
     }
 
@@ -993,9 +1017,9 @@ impl MentalHealthContract {
         if admin != emergency_addr {
             return Err(Error::NotAuthorized);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::AuthorizedResolver(resolver.clone()), &true);
+        let resolver_key = DataKey::AuthorizedResolver(resolver.clone());
+        env.storage().persistent().set(&resolver_key, &true);
+        ttl_config::extend_critical_ttl(&env, &resolver_key);
         Ok(())
     }
 
@@ -1023,17 +1047,21 @@ impl MentalHealthContract {
         ttl_config::extend_instance_ttl(&env);
         caller.require_auth();
         // Verify caller is authorized
+        let resolver_key = DataKey::AuthorizedResolver(caller.clone());
+        ttl_config::extend_critical_ttl_if_exists(&env, &resolver_key);
         let is_authorized: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::AuthorizedResolver(caller.clone()))
+            .get(&resolver_key)
             .unwrap_or(false);
         if !is_authorized {
             return Err(Error::NotAuthorized);
         }
+        let mapping_key = DataKey::PseudonymMapping(pseudonym);
+        ttl_config::extend_critical_ttl_if_exists(&env, &mapping_key);
         env.storage()
             .persistent()
-            .get(&DataKey::PseudonymMapping(pseudonym))
+            .get(&mapping_key)
             .ok_or(Error::NotFound)
     }
 }

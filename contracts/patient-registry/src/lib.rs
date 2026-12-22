@@ -2923,6 +2923,19 @@ impl MedicalRegistry {
             return false;
         }
 
+        let key = DataKey::ExportTicketRecord(ticket.nonce.clone());
+        let mut record: StoredExportTicket = match env.storage().persistent().get(&key) {
+            Some(r) => r,
+            None => return false,
+        };
+        if record.used
+            || record.patient != ticket.patient
+            || record.issued_at != ticket.issued_at
+            || record.expires_at != ticket.expires_at
+        {
+            return false;
+        }
+
         record.used = true;
         env.storage().persistent().set(&key, &record);
         true

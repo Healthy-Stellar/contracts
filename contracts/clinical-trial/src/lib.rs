@@ -109,6 +109,25 @@ pub struct ParticipantReEnrolled {
     pub trial_record_id: u64,
 }
 
+#[contractevent]
+pub struct DsmbAppointed {
+    pub trial_record_id: u64,
+    pub appointed_by: Address,
+    pub member_count: u32,
+}
+
+#[contractevent]
+pub struct SafetyHaltResumeProposed {
+    pub trial_record_id: u64,
+    pub proposed_by: Address,
+}
+
+#[contractevent]
+pub struct SafetyHaltResumed {
+    pub trial_record_id: u64,
+    pub approval_count: u32,
+}
+
 /// Error codes for clinical trial operations
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -149,6 +168,16 @@ pub enum Error {
     TrialClosed = 29,
     /// Prior enrolment is still active; cannot re-enrol.
     PriorEnrollmentActive = 30,
+    /// The DSMB member list cannot be changed while a halt proposal is pending.
+    DsmbMembershipLocked = 31,
+    /// A DSMB member address is not permitted (e.g. the PI or a site investigator).
+    InvalidDsmbMember = 32,
+    /// Duplicate addresses were supplied in the DSMB member list.
+    DuplicateDsmbMember = 33,
+    /// The trial is not currently suspended; no resume is possible.
+    TrialNotSuspended = 34,
+    /// No resume proposal is pending for this trial.
+    NoResumePending = 35,
 }
 
 /// Maximum number of inclusion or exclusion criteria rules per trial.
@@ -222,6 +251,7 @@ impl ClinicalTrialContract {
 
         // Store trial record
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         // Emit event
         TrialRegistered {
@@ -263,6 +293,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_criteria(&env, &criteria);
+        ttl_config::extend_critical_ttl(&env, &DataKey::EligibilityCriteria(trial_record_id));
 
         Ok(())
     }
@@ -318,7 +349,7 @@ impl ClinicalTrialContract {
 
         // Populate disqualifying_factors from failed inclusion and matched exclusion rules
         for (i, artifact) in evaluation_artifacts.iter().enumerate() {
-            if i < criteria.inclusion_criteria.len() {
+            if (i as u32) < criteria.inclusion_criteria.len() {
                 // Inclusion rule
                 if !artifact.passed {
                     disqualifying_factors.push_back(artifact.explanation.clone());
@@ -401,12 +432,14 @@ impl ClinicalTrialContract {
 
         // Store enrollment record
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
         storage::add_trial_enrollment(&env, trial_record_id, enrollment_id);
         storage::add_patient_enrollment(&env, &patient_id, enrollment_id);
 
         // Update trial enrollment count
         trial.current_enrollment += 1;
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         // Emit event
         ParticipantEnrolled {
@@ -436,6 +469,7 @@ impl ClinicalTrialContract {
         }
 
         storage::set_consent_version(&env, trial_record_id, &consent_hash);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ConsentVersion(trial_record_id));
         Ok(())
     }
 
@@ -489,6 +523,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_study_visit(&env, &visit);
+        ttl_config::extend_critical_ttl(&env, &DataKey::StudyVisit(enrollment_id, visit_number));
 
         Ok(())
     }
@@ -540,6 +575,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_adverse_event(&env, &event);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AdverseEvent(event_id));
 
         // Emit event
         AdverseEventReported {
@@ -581,6 +617,7 @@ impl ClinicalTrialContract {
         enrollment.data_retention_consent = data_retention_consent;
 
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
 
         // Update trial enrollment count
         let mut trial = storage::get_trial(&env, enrollment.trial_record_id)?;
@@ -588,6 +625,7 @@ impl ClinicalTrialContract {
             trial.current_enrollment -= 1;
         }
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(enrollment.trial_record_id));
 
         // Decrement site enrollment if this enrollment was site-scoped
         if let Some(site_id) = enrollment.site_id {
@@ -652,6 +690,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_protocol_deviation(&env, enrollment_id, &deviation);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProtocolDeviation(enrollment_id));
 
         Ok(())
     }
@@ -685,6 +724,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_safety_report(&env, trial_record_id, &report);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SafetyReport(trial_record_id));
 
         // Emit event
         SafetyReportSubmitted {
@@ -750,6 +790,7 @@ impl ClinicalTrialContract {
 
     /// Get trial information
     pub fn get_trial(env: Env, trial_record_id: u64) -> Result<types::ClinicalTrial, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Trial(trial_record_id));
         storage::get_trial(&env, trial_record_id)
     }
 
@@ -761,6 +802,7 @@ impl ClinicalTrialContract {
     ) -> Result<ParticipantEnrollment, Error> {
         requester.require_auth();
 
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Enrollment(enrollment_id));
         let enrollment = storage::get_enrollment(&env, enrollment_id)?;
 
         // Check authorization (patient or PI)
@@ -780,6 +822,7 @@ impl ClinicalTrialContract {
     ) -> Result<AdverseEventReport, Error> {
         requester.require_auth();
 
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::AdverseEvent(event_id));
         let event = storage::get_adverse_event(&env, event_id)?;
         let enrollment = storage::get_enrollment(&env, event.enrollment_id)?;
         let trial = storage::get_trial(&env, enrollment.trial_record_id)?;
@@ -792,25 +835,64 @@ impl ClinicalTrialContract {
         Ok(event)
     }
 
-    /// Appoint DSMB members for a trial (PI only)
+    /// Appoint DSMB members for a trial.
+    ///
+    /// The DSMB must be independent of the investigators it oversees, so only
+    /// the sponsor or the IRB (admin-managed roles) may appoint it — never the
+    /// principal investigator. The PI and any site investigators are rejected
+    /// as members, and duplicate addresses are rejected.
+    ///
+    /// Membership is locked while a safety-halt proposal is pending so the
+    /// voting threshold cannot be manipulated mid-vote.
     pub fn appoint_dsmb(
         env: Env,
         trial_record_id: u64,
-        principal_investigator: Address,
+        appointer: Address,
         members: Vec<Address>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        principal_investigator.require_auth();
+        appointer.require_auth();
         if members.len() > MAX_DSMB_MEMBERS {
             return Err(Error::InputTooLarge);
         }
 
         let trial = storage::get_trial(&env, trial_record_id)?;
-        if trial.principal_investigator != principal_investigator {
+
+        // Only the sponsor or IRB may appoint the DSMB.
+        if !storage::is_sponsor_or_irb(&env, &appointer) {
             return Err(Error::Unauthorized);
         }
 
-        storage::save_dsmb_members(&env, trial_record_id, &members);
+        // Membership cannot change while a halt proposal is pending.
+        if let Some(existing) = storage::get_safety_halt(&env, trial_record_id) {
+            if existing.status == types::SafetyHaltStatus::Pending {
+                return Err(Error::DsmbMembershipLocked);
+            }
+        }
+
+        // Reject the PI and site investigators, and de-duplicate.
+        let mut seen: Vec<Address> = Vec::new(&env);
+        for member in members.iter() {
+            if member == trial.principal_investigator {
+                return Err(Error::InvalidDsmbMember);
+            }
+            if storage::is_site_investigator(&env, trial_record_id, &member) {
+                return Err(Error::InvalidDsmbMember);
+            }
+            if seen.contains(&member) {
+                return Err(Error::DuplicateDsmbMember);
+            }
+            seen.push_back(member);
+        }
+
+        storage::save_dsmb_members(&env, trial_record_id, &seen);
+
+        DsmbAppointed {
+            trial_record_id,
+            appointed_by: appointer,
+            member_count: seen.len(),
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -851,6 +933,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_safety_halt(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SafetyHalt(trial_record_id));
 
         SafetyHaltProposed {
             trial_record_id,
@@ -897,6 +980,7 @@ impl ClinicalTrialContract {
             let mut trial = storage::get_trial(&env, trial_record_id)?;
             trial.status = TrialStatus::Suspended;
             storage::save_trial(&env, &trial);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
             SafetyHaltApproved {
                 trial_record_id,
@@ -906,6 +990,109 @@ impl ClinicalTrialContract {
         }
 
         storage::save_safety_halt(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SafetyHalt(trial_record_id));
+
+        Ok(())
+    }
+
+    /// Propose resuming a suspended trial (DSMB member only).
+    /// The proposer's vote is automatically counted as the first approval.
+    pub fn propose_resume(
+        env: Env,
+        trial_record_id: u64,
+        dsmb_member: Address,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        dsmb_member.require_auth();
+
+        let members = storage::get_dsmb_members(&env, trial_record_id)
+            .ok_or(Error::NoDsmBoardConfigured)?;
+        if !members.contains(&dsmb_member) {
+            return Err(Error::NotDsmBoardMember);
+        }
+
+        let trial = storage::get_trial(&env, trial_record_id)?;
+        if trial.status != TrialStatus::Suspended {
+            return Err(Error::TrialNotSuspended);
+        }
+
+        if let Some(existing) = storage::get_resume_proposal(&env, trial_record_id) {
+            if existing.status == types::SafetyHaltStatus::Pending {
+                return Err(Error::SafetyHaltAlreadyActive);
+            }
+        }
+
+        let mut approvals = Vec::new(&env);
+        approvals.push_back(dsmb_member.clone());
+
+        let proposal = types::SafetyHaltProposal {
+            trial_record_id,
+            proposed_by: dsmb_member.clone(),
+            reason_hash,
+            approvals,
+            status: types::SafetyHaltStatus::Pending,
+            proposed_at: env.ledger().timestamp(),
+        };
+
+        storage::save_resume_proposal(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ResumeProposal(trial_record_id));
+
+        SafetyHaltResumeProposed {
+            trial_record_id,
+            proposed_by: dsmb_member,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Cast an approval vote on the pending resume proposal (DSMB member only).
+    /// When votes reach majority of the board the trial returns to Active.
+    pub fn approve_resume(
+        env: Env,
+        trial_record_id: u64,
+        dsmb_member: Address,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        dsmb_member.require_auth();
+
+        let members = storage::get_dsmb_members(&env, trial_record_id)
+            .ok_or(Error::NoDsmBoardConfigured)?;
+        if !members.contains(&dsmb_member) {
+            return Err(Error::NotDsmBoardMember);
+        }
+
+        let mut proposal = storage::get_resume_proposal(&env, trial_record_id)
+            .ok_or(Error::NoResumePending)?;
+        if proposal.status != types::SafetyHaltStatus::Pending {
+            return Err(Error::NoResumePending);
+        }
+
+        if proposal.approvals.contains(&dsmb_member) {
+            return Err(Error::AlreadyVoted);
+        }
+
+        proposal.approvals.push_back(dsmb_member);
+
+        let threshold = members.len() / 2 + 1;
+        if proposal.approvals.len() >= threshold {
+            proposal.status = types::SafetyHaltStatus::Approved;
+
+            let mut trial = storage::get_trial(&env, trial_record_id)?;
+            trial.status = TrialStatus::Active;
+            storage::save_trial(&env, &trial);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
+
+            SafetyHaltResumed {
+                trial_record_id,
+                approval_count: proposal.approvals.len(),
+            }
+            .publish(&env);
+        }
+
+        storage::save_resume_proposal(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ResumeProposal(trial_record_id));
 
         Ok(())
     }
@@ -913,6 +1100,14 @@ impl ClinicalTrialContract {
     /// Get the DSMB member list for a trial
     pub fn get_dsmb_members(env: Env, trial_record_id: u64) -> Result<Vec<Address>, Error> {
         storage::get_dsmb_members(&env, trial_record_id).ok_or(Error::NoDsmBoardConfigured)
+    }
+
+    /// Get the current resume proposal for a trial, if any
+    pub fn get_resume_proposal(
+        env: Env,
+        trial_record_id: u64,
+    ) -> Option<types::SafetyHaltProposal> {
+        storage::get_resume_proposal(&env, trial_record_id)
     }
 
     /// Get the current safety-halt proposal for a trial, if any
@@ -952,6 +1147,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_site(&env, &site);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Site(trial_record_id, site_id));
         storage::add_trial_site(&env, trial_record_id, site_id);
 
         Ok(site_id)
@@ -1031,14 +1227,17 @@ impl ClinicalTrialContract {
         };
 
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
         storage::add_trial_enrollment(&env, trial_record_id, enrollment_id);
         storage::add_patient_enrollment(&env, &patient_id, enrollment_id);
 
         site.enrolled += 1;
         storage::save_site(&env, &site);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Site(trial_record_id, site_id));
 
         trial.current_enrollment += 1;
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         ParticipantEnrolled {
             enrollment_id,
@@ -1137,11 +1336,13 @@ impl ClinicalTrialContract {
         };
 
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
         storage::add_trial_enrollment(&env, trial_record_id, enrollment_id);
         storage::add_patient_enrollment(&env, &patient_id, enrollment_id);
 
         trial.current_enrollment += 1;
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         // Increment site enrollment if re-enrolling at a site
         if let Some(site_id) = prior.site_id {
@@ -1149,6 +1350,7 @@ impl ClinicalTrialContract {
                 .ok_or(Error::SiteNotFound)?;
             site.enrolled += 1;
             storage::save_site(&env, &site);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Site(trial_record_id, site_id));
         }
 
         ParticipantReEnrolled {
@@ -1196,6 +1398,7 @@ impl ClinicalTrialContract {
         trial.study_phase = new_phase.clone();
         trial.protocol_hash = new_protocol_hash.clone();
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         TrialPhaseAdvanced {
             trial_record_id,
@@ -1243,9 +1446,11 @@ impl ClinicalTrialContract {
         };
 
         storage::append_amendment(&env, &amendment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AmendmentLog(trial_record_id));
 
         trial.protocol_hash = new_hash.clone();
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         ProtocolAmendmentRecorded {
             trial_record_id,
@@ -1263,6 +1468,7 @@ impl ClinicalTrialContract {
         env: Env,
         trial_record_id: u64,
     ) -> Vec<ProtocolAmendment> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::AmendmentLog(trial_record_id));
         storage::get_amendment_log(&env, trial_record_id)
     }
 
