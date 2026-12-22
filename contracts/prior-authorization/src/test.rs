@@ -332,6 +332,25 @@ fn test_review_already_approved_fails() {
     assert!(result.is_err());
 }
 
+// #1208: an in-flight request must survive past the default persistent TTL.
+#[test]
+fn test_review_after_default_ttl_is_allowed() {
+    let (env, provider, patient, insurer) = setup();
+    env.ledger().with_mut(|li| li.timestamp = 1_000_000);
+    let client = setup_client(&env, &insurer);
+    let id = submit(&env, &client, &provider, &patient, &insurer);
+
+    // Advance the ledger well past the default persistent entry TTL.
+    env.ledger().with_mut(|li| li.sequence_number += 1_000_000);
+
+    let reviewer = Address::generate(&env);
+    approve(&env, &client, id, &reviewer);
+
+    let info = client.get_authorization_status(&id, &provider);
+    assert!(matches!(info.status, AuthStatus::Approved));
+    assert_eq!(info.approved_units, Some(10));
+}
+
 // #1101: a missed SLA must not block the decision.
 #[test]
 fn test_review_after_deadline_is_allowed() {

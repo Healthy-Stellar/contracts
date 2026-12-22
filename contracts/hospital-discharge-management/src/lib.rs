@@ -108,6 +108,7 @@ impl HospitalDischargeContract {
 
         // Store the plan
         save_discharge_plan(&env, plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(plan_id));
 
         // Emit event
         env.events().publish(
@@ -182,10 +183,12 @@ impl HospitalDischargeContract {
 
         // Store assessment
         save_readiness_assessment(&env, discharge_plan_id, &assessment);
+        ttl_config::extend_operational_ttl(&env, &DataKey::ReadinessAssessment(discharge_plan_id));
 
         // Update plan status
         plan.status = DischargeStatus::ReadinessAssessed;
         save_discharge_plan(&env, discharge_plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -233,10 +236,12 @@ impl HospitalDischargeContract {
 
         // Store orders (append-only history)
         save_discharge_orders(&env, discharge_plan_id, &orders);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargeOrders(discharge_plan_id));
 
         // Update plan status
         plan.status = DischargeStatus::OrdersCreated;
         save_discharge_plan(&env, discharge_plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(discharge_plan_id));
 
         // Emit event
         env.events()
@@ -280,6 +285,7 @@ impl HospitalDischargeContract {
 
         // Store arrangement (append-only history)
         save_home_health_arrangement(&env, discharge_plan_id, &home_health);
+        ttl_config::extend_operational_ttl(&env, &DataKey::HomeHealth(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -323,6 +329,7 @@ impl HospitalDischargeContract {
 
         // Store DME order (append-only history)
         save_dme_order(&env, discharge_plan_id, &dme_order);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DMEOrder(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -363,6 +370,7 @@ impl HospitalDischargeContract {
             }
             let appt_id = get_and_increment_appointment_counter(&env);
             save_followup_appointment(&env, discharge_plan_id, appt_id, &appointment);
+            ttl_config::extend_operational_ttl(&env, &DataKey::FollowUpAppointment(discharge_plan_id, appt_id));
             appointment_ids.push_back(appt_id);
         }
 
@@ -408,6 +416,7 @@ impl HospitalDischargeContract {
 
         // Store education record (append-only history)
         save_discharge_education(&env, discharge_plan_id, &education);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargeEducation(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -451,6 +460,7 @@ impl HospitalDischargeContract {
 
         // Store coordination (append-only history)
         save_snf_coordination(&env, discharge_plan_id, &coordination);
+        ttl_config::extend_operational_ttl(&env, &DataKey::SNFCoordination(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -497,6 +507,7 @@ impl HospitalDischargeContract {
 
         // Save updated plan
         save_discharge_plan(&env, discharge_plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(discharge_plan_id));
 
         // Store completion details
         let completion = DischargeCompletion {
@@ -508,6 +519,7 @@ impl HospitalDischargeContract {
         };
 
         save_discharge_completion(&env, discharge_plan_id, &completion);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargeCompletion(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -542,6 +554,7 @@ impl HospitalDischargeContract {
 
         // Save updated plan
         save_discharge_plan(&env, discharge_plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -594,6 +607,7 @@ impl HospitalDischargeContract {
 
         // Store risk tracking (append-only history)
         save_readmission_risk(&env, discharge_plan_id, &risk_tracking);
+        ttl_config::extend_operational_ttl(&env, &DataKey::ReadmissionRisk(discharge_plan_id));
 
         // Emit event
         env.events().publish(
@@ -622,6 +636,7 @@ impl HospitalDischargeContract {
         }
         plan.created_by = new_lead.clone();
         save_discharge_plan(&env, discharge_plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(discharge_plan_id));
         env.events().publish(
             (Symbol::new(&env, "plan_reassigned"),),
             (discharge_plan_id, new_lead),
@@ -646,6 +661,7 @@ impl HospitalDischargeContract {
         }
         plan.status = DischargeStatus::Cancelled;
         save_discharge_plan(&env, discharge_plan_id, &plan);
+        ttl_config::extend_operational_ttl(&env, &DataKey::DischargePlan(discharge_plan_id));
         env.events().publish(
             (Symbol::new(&env, "discharge_cancelled"),),
             discharge_plan_id,
@@ -757,6 +773,7 @@ impl HospitalDischargeContract {
     /// Authorize writes for any provider currently affiliated with the plan's hospital,
     /// or the plan's current lead. Registries are re-checked on every call.
     fn verify_plan_authorization(env: &Env, caller: &Address, plan_id: u64) -> Result<(), Error> {
+        ttl_config::extend_operational_ttl_if_exists(env, &DataKey::DischargePlan(plan_id));
         let plan = get_discharge_plan(env, plan_id)?;
         if caller == &plan.created_by {
             return Ok(());
@@ -772,6 +789,7 @@ impl HospitalDischargeContract {
 
     /// Authorize reads for the care team (affiliated providers), the plan lead, or the admin.
     fn verify_read_authorization(env: &Env, caller: &Address, plan_id: u64) -> Result<(), Error> {
+        ttl_config::extend_operational_ttl_if_exists(env, &DataKey::DischargePlan(plan_id));
         let plan = get_discharge_plan(env, plan_id)?;
         if caller == &plan.created_by {
             return Ok(());
@@ -792,6 +810,7 @@ impl HospitalDischargeContract {
 
     /// Reject writes once a plan is Completed or Cancelled.
     fn require_active_plan(env: &Env, plan_id: u64) -> Result<(), Error> {
+        ttl_config::extend_operational_ttl_if_exists(env, &DataKey::DischargePlan(plan_id));
         let plan = get_discharge_plan(env, plan_id)?;
         if plan.status == DischargeStatus::Completed || plan.status == DischargeStatus::Cancelled {
             return Err(Error::InvalidStatus);
@@ -806,6 +825,7 @@ impl HospitalDischargeContract {
         override_reason_hash: Option<BytesN<32>>,
         approver: Option<Address>,
     ) -> Result<(), Error> {
+        ttl_config::extend_operational_ttl_if_exists(env, &DataKey::ReadinessAssessment(plan_id));
         let assessment = get_readiness_assessment(env, plan_id)?;
         if assessment.readiness_level == ReadinessLevel::Ready {
             return Ok(());

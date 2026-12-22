@@ -153,10 +153,14 @@ fn validate_tooth_number(notation: Notation, tooth_number: &String) -> Result<()
 }
 
 fn load_chart(env: &Env, chart_id: u64) -> Result<DentalChart, Error> {
-    env.storage()
+    let key = DataKey::Chart(chart_id);
+    let chart = env
+        .storage()
         .persistent()
-        .get(&DataKey::Chart(chart_id))
-        .ok_or(Error::NotFound)
+        .get(&key)
+        .ok_or(Error::NotFound)?;
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    Ok(chart)
 }
 
 #[contract]
@@ -190,6 +194,7 @@ impl DentalRecordsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Chart(count), &chart);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Chart(count));
 
         Ok(count)
     }
@@ -225,6 +230,10 @@ impl DentalRecordsContract {
             &DataKey::ToothCond(chart_id, tooth_number, surface),
             &tooth_cond,
         );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ToothCond(chart_id, tooth_number, surface),
+        );
 
         ToothCondRecorded {
             version: EVENT_VERSION,
@@ -242,9 +251,12 @@ impl DentalRecordsContract {
         tooth_number: String,
         surface: ToothSurface,
     ) -> Option<ToothCondition> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ToothCond(chart_id, tooth_number, surface))
+        let key = DataKey::ToothCond(chart_id, tooth_number, surface);
+        let cond = env.storage().persistent().get(&key);
+        if cond.is_some() {
+            ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        }
+        cond
     }
 
     pub fn record_periodontal_assessment(
@@ -273,6 +285,7 @@ impl DentalRecordsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Perio(chart_id, tooth_number, site), &assessment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Perio(chart_id, tooth_number, site));
 
         Ok(())
     }
@@ -302,6 +315,7 @@ impl DentalRecordsContract {
         };
 
         env.storage().persistent().set(&DataKey::Plan(count), &plan);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Plan(count));
 
         Ok(count)
     }
@@ -319,11 +333,13 @@ impl DentalRecordsContract {
         temporal::must_be_future(&env, scheduled_date)
             .map_err(|_| Error::InvalidScheduledDate)?;
 
+        let plan_key = DataKey::Plan(treatment_plan_id);
         let plan: TreatmentPlan = env
             .storage()
             .persistent()
-            .get(&DataKey::Plan(treatment_plan_id))
+            .get(&plan_key)
             .ok_or(Error::NotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &plan_key);
         plan.patient_id.require_auth();
 
         let count = safe_increment(&env, &DataKey::AppointmentCount);
@@ -338,6 +354,7 @@ impl DentalRecordsContract {
         };
 
         env.storage().persistent().set(&DataKey::Appt(count), &appt);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Appt(count));
 
         ProcedureScheduled {
             version: EVENT_VERSION,
@@ -366,18 +383,22 @@ impl DentalRecordsContract {
         temporal::not_future(&env, procedure_date)
             .map_err(|_| Error::InvalidPastDate)?;
 
+        let appt_key = DataKey::Appt(appointment_id);
         let mut appt: Appointment = env
             .storage()
             .persistent()
-            .get(&DataKey::Appt(appointment_id))
+            .get(&appt_key)
             .ok_or(Error::NotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &appt_key);
 
         // #600 – ensure the caller is actually the dentist assigned to this treatment plan
+        let plan_key = DataKey::Plan(appt.treatment_plan_id);
         let plan: TreatmentPlan = env
             .storage()
             .persistent()
-            .get(&DataKey::Plan(appt.treatment_plan_id))
+            .get(&plan_key)
             .ok_or(Error::NotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &plan_key);
         if dentist_id != plan.dentist_id {
             return Err(Error::Unauthorized);
         }
@@ -386,6 +407,7 @@ impl DentalRecordsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Appt(appointment_id), &appt);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Appt(appointment_id));
 
         let log = ProcedureLog {
             dentist_id,
@@ -399,6 +421,7 @@ impl DentalRecordsContract {
         env.storage()
             .persistent()
             .set(&DataKey::ProcedureLog(appointment_id), &log);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProcedureLog(appointment_id));
 
         ProcedurePerformed {
             version: EVENT_VERSION,
@@ -466,12 +489,11 @@ impl DentalRecordsContract {
         index.push_back(count);
         env.storage()
             .persistent()
-            .set(&DataKey::RadiographIndex(patient_id), &index);
+            .set(&DataKey::RadiographIndex(patient_id.clone()), &index);
 
         // Bump TTL on write so the record does not expire.
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Radiograph(count), RADIOGRAPH_TTL, RADIOGRAPH_TTL);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Radiograph(count));
+        ttl_config::extend_critical_ttl(&env, &DataKey::RadiographIndex(patient_id));
 
         RadiographRecorded {
             version: EVENT_VERSION,
@@ -500,6 +522,8 @@ impl DentalRecordsContract {
             return Err(Error::Unauthorized);
         }
 
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Radiograph(radiograph_id));
+
         Ok(radiograph)
     }
 
@@ -516,11 +540,13 @@ impl DentalRecordsContract {
             return Err(Error::Unauthorized);
         }
 
+        let index_key = DataKey::RadiographIndex(patient_id);
         let index: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::RadiographIndex(patient_id))
+            .get(&index_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &index_key);
 
         let mut page = Vec::new(&env);
         let end = core::cmp::min(start.saturating_add(limit), index.len());
@@ -540,11 +566,13 @@ impl DentalRecordsContract {
             .unwrap_or(0);
         let mut i = 1;
         while i <= chart_count {
+            let key = DataKey::Chart(i);
             if let Some(chart) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, DentalChart>(&DataKey::Chart(i))
+                .get::<DataKey, DentalChart>(&key)
             {
+                ttl_config::extend_critical_ttl_if_exists(env, &key);
                 if &chart.patient_id == patient_id && &chart.dentist_id == dentist_id {
                     return true;
                 }
