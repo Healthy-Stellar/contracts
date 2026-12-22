@@ -21,6 +21,23 @@
 //!   `min(proof_expiry, now + nullifier_ttl)`.
 //! - Integration point: other contracts call `verify_eligibility` and receive
 //!   a typed `Ok(())` / `Err(Error)` they can gate their own logic on.
+//!
+//! ## Replay-protection assumptions (persistent TTL)
+//!
+//! Replay protection must not depend on client tooling restoring archived
+//! entries. Every persistent entry written by this contract is therefore
+//! extended with `ttl_config::extend_critical_ttl` so it stays live for at
+//! least the default persistent TTL, and hot reads (`is_nullified`,
+//! `is_eligible`, and the internal nullifier check) refresh live entries with
+//! `extend_critical_ttl_if_exists`.
+//!
+//! A nullifier written at ledger time `T` is extended to live until at least
+//! `max(proof_expiry, T + nullifier_ttl)` — the proof's own validity window —
+//! and never less than the default persistent TTL. Because `proof_expiry` is
+//! checked against the ledger timestamp before the nullifier is consulted, a
+//! proof whose nullifier has lapsed is already expired and cannot be
+//! replayed. The nullifier entry itself is only allowed to be archived once
+//! both the proof and the configured nullifier TTL have elapsed.
 
 // ── Mainnet deployment gate ───────────────────────────────────────────────────
 // Building with `--features mainnet` is a hard error until a real Groth16/PLONK
@@ -188,7 +205,9 @@ impl ZkEligibility {
     pub fn __constructor(env: Env, admin: Address) {
         ttl_config::extend_instance_ttl(&env);
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().set(&DataKey::Initialized, &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Initialized);
     }
 
     /// Set the nullifier TTL in seconds. Admin only. Must be within
@@ -202,6 +221,7 @@ impl ZkEligibility {
         env.storage()
             .persistent()
             .set(&DataKey::NullifierTtlSeconds, &ttl_seconds);
+        ttl_config::extend_critical_ttl(&env, &DataKey::NullifierTtlSeconds);
         env.events()
             .publish((symbol_short!("nul_ttl"),), ttl_seconds);
         Ok(())
@@ -232,6 +252,7 @@ impl ZkEligibility {
             migrated_to: 0,
         };
         env.storage().persistent().set(&key, &entry);
+        ttl_config::extend_critical_ttl(&env, &key);
         env.events()
             .publish((symbol_short!("vk_reg"), schema_version), symbol_short!("ok"));
         Ok(())
@@ -262,6 +283,7 @@ impl ZkEligibility {
 
         entry.active = false;
         env.storage().persistent().set(&key, &entry);
+        ttl_config::extend_critical_ttl(&env, &key);
         env.events()
             .publish((symbol_short!("vk_dep"), schema_version), symbol_short!("ok"));
         Ok(())
@@ -333,6 +355,7 @@ impl ZkEligibility {
 
         old_entry.migrated_to = new_version;
         env.storage().persistent().set(&old_key, &old_entry);
+        ttl_config::extend_critical_ttl(&env, &old_key);
 
         env.events().publish(
             (symbol_short!("sch_migr"), old_version),
@@ -602,11 +625,9 @@ impl ZkEligibility {
     ///   deprecated schemas have their nullifiers invalidated so subjects
     ///   can re-verify under the new key.
     fn nullifier_active(env: &Env, proof_hash: &BytesN<32>) -> bool {
-        let record: NullifierRecord = match env
-            .storage()
-            .persistent()
-            .get(&DataKey::Nullifier(proof_hash.clone()))
-        {
+        let key = DataKey::Nullifier(proof_hash.clone());
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
+        let record: NullifierRecord = match env.storage().persistent().get(&key) {
             Some(r) => r,
             None => return false,
         };
@@ -627,16 +648,23 @@ impl ZkEligibility {
 
     /// Keeps the nullifier at least until the proof's own expiry, so the proof
     /// cannot be replayed after its nullifier lapses.
+    ///
+    /// The persistent entry is extended to live for at least
+    /// `max(proof_expiry, now + nullifier_ttl)` (and never less than the
+    /// default persistent TTL), so replay protection does not depend on
+    /// client-side footprint restoration.
     fn store_nullifier(env: &Env, proof_hash: &BytesN<32>, schema_version: u32, proof_expiry: u64) {
-        let ttl_expiry = env
-            .ledger()
-            .timestamp()
-            .saturating_add(Self::nullifier_ttl(env) as u64);
+        let now = env.ledger().timestamp();
+        let ttl_expiry = now.saturating_add(Self::nullifier_ttl(env) as u64);
         let expires_at = proof_expiry.max(ttl_expiry);
+        let key = DataKey::Nullifier(proof_hash.clone());
         env.storage().persistent().set(
-            &DataKey::Nullifier(proof_hash.clone()),
+            &key,
             &NullifierRecord { schema_version, expires_at },
         );
+        // Extend the persistent entry to cover the full proof validity window.
+        let live_until = expires_at.saturating_sub(now);
+        ttl_config::extend_critical_ttl_for(&env, &key, live_until);
     }
 
     /// Inner verification logic for a single (subject, bundle) pair that
@@ -716,7 +744,7 @@ impl ZkEligibility {
         let eligibility_expires_at = expiry.min(
             env.ledger()
                 .timestamp()
-                .saturating_add(Self::nullifier_ttl(&env) as u64),
+                .saturating_add(Self::nullifier_ttl(env) as u64),
         );
         env.storage().persistent().set(
             &DataKey::Eligibility(subject.clone()),
@@ -778,7 +806,9 @@ impl ZkEligibility {
         }
         let expiry = env.ledger().timestamp() + ADMIN_ROTATION_WINDOW;
         env.storage().persistent().set(&DataKey::PendingAdmin, &new_admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PendingAdmin);
         env.storage().persistent().set(&DataKey::RotationExpiry, &expiry);
+        ttl_config::extend_critical_ttl(&env, &DataKey::RotationExpiry);
         Ok(())
     }
 
@@ -806,6 +836,7 @@ impl ZkEligibility {
             return Err(Error::RotationExpired);
         }
         env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().remove(&DataKey::PendingAdmin);
         env.storage().persistent().remove(&DataKey::RotationExpiry);
         Ok(())

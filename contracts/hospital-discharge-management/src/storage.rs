@@ -1,4 +1,5 @@
 use shared::counters::safe_increment;
+use shared::ttl_config;
 use soroban_sdk::{Address, Env, Symbol};
 
 use crate::types::*;
@@ -36,43 +37,51 @@ pub fn get_and_increment_appointment_counter(env: &Env) -> u64 {
 
 // Discharge Plan storage
 pub fn save_discharge_plan(env: &Env, plan_id: u64, plan: &DischargePlan) {
-    env.storage().persistent().set(&(PLAN, plan_id), plan);
+    let key = (PLAN, plan_id);
+    env.storage().persistent().set(&key, plan);
+    ttl_config::extend_operational_ttl(env, &key);
 }
 
 pub fn get_discharge_plan(env: &Env, plan_id: u64) -> Result<DischargePlan, Error> {
+    let key = (PLAN, plan_id);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(PLAN, plan_id))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
 // Readiness Assessment storage
 pub fn save_readiness_assessment(env: &Env, plan_id: u64, assessment: &ReadinessScore) {
-    env.storage()
-        .persistent()
-        .set(&(ASSESS, plan_id), assessment);
+    let key = (ASSESS, plan_id);
+    env.storage().persistent().set(&key, assessment);
+    ttl_config::extend_operational_ttl(env, &key);
 }
 
 pub fn get_readiness_assessment(env: &Env, plan_id: u64) -> Result<ReadinessScore, Error> {
+    let key = (ASSESS, plan_id);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(ASSESS, plan_id))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
 // Discharge Orders storage (append-only history)
 pub fn save_discharge_orders(env: &Env, plan_id: u64, orders: &DischargeOrders) -> u64 {
     let seq = safe_increment(env, &(ORDERS_CTR, plan_id));
-    env.storage()
-        .persistent()
-        .set(&(ORDERS, plan_id, seq), orders);
+    let key = (ORDERS, plan_id, seq);
+    env.storage().persistent().set(&key, orders);
+    ttl_config::extend_operational_ttl(env, &key);
     seq
 }
 
 pub fn get_discharge_orders(env: &Env, plan_id: u64, seq: u64) -> Result<DischargeOrders, Error> {
+    let key = (ORDERS, plan_id, seq);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(ORDERS, plan_id, seq))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
@@ -101,9 +110,9 @@ pub fn save_home_health_arrangement(
     arrangement: &HomeHealthArrangement,
 ) -> u64 {
     let seq = safe_increment(env, &(HH_CTR, plan_id));
-    env.storage()
-        .persistent()
-        .set(&(HOME_HLT, plan_id, seq), arrangement);
+    let key = (HOME_HLT, plan_id, seq);
+    env.storage().persistent().set(&key, arrangement);
+    ttl_config::extend_operational_ttl(env, &key);
     seq
 }
 
@@ -112,9 +121,11 @@ pub fn get_home_health_arrangement(
     plan_id: u64,
     seq: u64,
 ) -> Result<HomeHealthArrangement, Error> {
+    let key = (HOME_HLT, plan_id, seq);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(HOME_HLT, plan_id, seq))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
@@ -128,14 +139,18 @@ pub fn get_home_health_count(env: &Env, plan_id: u64) -> u64 {
 // DME Order storage (append-only list)
 pub fn save_dme_order(env: &Env, plan_id: u64, order: &DMEOrder) -> u64 {
     let seq = safe_increment(env, &(DME_CTR, plan_id));
-    env.storage().persistent().set(&(DME, plan_id, seq), order);
+    let key = (DME, plan_id, seq);
+    env.storage().persistent().set(&key, order);
+    ttl_config::extend_operational_ttl(env, &key);
     seq
 }
 
 pub fn get_dme_order(env: &Env, plan_id: u64, seq: u64) -> Result<DMEOrder, Error> {
+    let key = (DME, plan_id, seq);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(DME, plan_id, seq))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
@@ -153,9 +168,9 @@ pub fn save_followup_appointment(
     appt_id: u64,
     appointment: &FollowUpAppointment,
 ) {
-    env.storage()
-        .persistent()
-        .set(&(APPT, plan_id, appt_id), appointment);
+    let key = (APPT, plan_id, appt_id);
+    env.storage().persistent().set(&key, appointment);
+    ttl_config::extend_operational_ttl(env, &key);
 }
 
 // Discharge Education storage (append-only list)
@@ -165,9 +180,9 @@ pub fn save_discharge_education(
     education: &DischargeEducation,
 ) -> u64 {
     let seq = safe_increment(env, &(EDU_CTR, plan_id));
-    env.storage()
-        .persistent()
-        .set(&(EDU, plan_id, seq), education);
+    let key = (EDU, plan_id, seq);
+    env.storage().persistent().set(&key, education);
+    ttl_config::extend_operational_ttl(env, &key);
     seq
 }
 
@@ -176,9 +191,11 @@ pub fn get_discharge_education(
     plan_id: u64,
     seq: u64,
 ) -> Result<DischargeEducation, Error> {
+    let key = (EDU, plan_id, seq);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(EDU, plan_id, seq))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
@@ -196,9 +213,9 @@ pub fn save_snf_coordination(
     coordination: &SNFCoordination,
 ) -> u64 {
     let seq = safe_increment(env, &(SNF_CTR, plan_id));
-    env.storage()
-        .persistent()
-        .set(&(SNF, plan_id, seq), coordination);
+    let key = (SNF, plan_id, seq);
+    env.storage().persistent().set(&key, coordination);
+    ttl_config::extend_operational_ttl(env, &key);
     seq
 }
 
@@ -207,9 +224,11 @@ pub fn get_snf_coordination(
     plan_id: u64,
     seq: u64,
 ) -> Result<SNFCoordination, Error> {
+    let key = (SNF, plan_id, seq);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(SNF, plan_id, seq))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
@@ -222,25 +241,29 @@ pub fn get_snf_count(env: &Env, plan_id: u64) -> u64 {
 
 // Discharge Completion storage
 pub fn save_discharge_completion(env: &Env, plan_id: u64, completion: &DischargeCompletion) {
-    env.storage()
-        .persistent()
-        .set(&(COMPLETE, plan_id), completion);
+    let key = (COMPLETE, plan_id);
+    env.storage().persistent().set(&key, completion);
+    ttl_config::extend_operational_ttl(env, &key);
 }
 
 pub fn get_discharge_completion(
     env: &Env,
     plan_id: u64,
 ) -> Result<DischargeCompletion, Error> {
+    let key = (COMPLETE, plan_id);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(COMPLETE, plan_id))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
 // Readmission Risk storage (append-only history)
 pub fn save_readmission_risk(env: &Env, plan_id: u64, risk: &ReadmissionRisk) -> u64 {
     let seq = safe_increment(env, &(RISK_CTR, plan_id));
-    env.storage().persistent().set(&(RISK, plan_id, seq), risk);
+    let key = (RISK, plan_id, seq);
+    env.storage().persistent().set(&key, risk);
+    ttl_config::extend_operational_ttl(env, &key);
     seq
 }
 
@@ -249,9 +272,11 @@ pub fn get_readmission_risk(
     plan_id: u64,
     seq: u64,
 ) -> Result<ReadmissionRisk, Error> {
+    let key = (RISK, plan_id, seq);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(RISK, plan_id, seq))
+        .get(&key)
         .ok_or(Error::PlanNotFound)
 }
 
@@ -275,13 +300,17 @@ pub fn get_risk_count(env: &Env, plan_id: u64) -> u64 {
 
 // Care team storage (per-plan list of authorized providers)
 pub fn save_care_team(env: &Env, plan_id: u64, team: &soroban_sdk::Vec<Address>) {
-    env.storage().persistent().set(&(CARE_TEAM, plan_id), team);
+    let key = (CARE_TEAM, plan_id);
+    env.storage().persistent().set(&key, team);
+    ttl_config::extend_operational_ttl(env, &key);
 }
 
 pub fn get_care_team(env: &Env, plan_id: u64) -> soroban_sdk::Vec<Address> {
+    let key = (CARE_TEAM, plan_id);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(CARE_TEAM, plan_id))
+        .get(&key)
         .unwrap_or_else(|| soroban_sdk::Vec::new(env))
 }
 
@@ -291,13 +320,15 @@ pub fn is_care_team_member(env: &Env, plan_id: u64, caller: &Address) -> bool {
 
 // Admin override records (reassignment / cancellation of stuck plans)
 pub fn save_override(env: &Env, plan_id: u64, record: &OverrideRecord) {
-    env.storage()
-        .persistent()
-        .set(&(OVERRIDE, plan_id), record);
+    let key = (OVERRIDE, plan_id);
+    env.storage().persistent().set(&key, record);
+    ttl_config::extend_operational_ttl(env, &key);
 }
 
 pub fn get_override(env: &Env, plan_id: u64) -> Option<OverrideRecord> {
-    env.storage().persistent().get(&(OVERRIDE, plan_id))
+    let key = (OVERRIDE, plan_id);
+    ttl_config::extend_operational_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
 }
 
 // Hospital Registry storage

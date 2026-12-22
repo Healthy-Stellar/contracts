@@ -13,6 +13,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pin cargo-deny so schema changes don't silently break the audit job
+  CARGO_DENY_VERSION: '0.16.3'
 
 jobs:
   audit:
@@ -168,7 +170,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
 
       - name: Check dependencies
         run: |
