@@ -205,14 +205,19 @@ impl UpgradeGovernance {
             panic!("invalid threshold");
         }
         env.storage().persistent().set(&DataKey::Signers, &signers);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Signers);
         env.storage()
             .persistent()
             .set(&DataKey::Threshold, &threshold);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Threshold);
         env.storage().persistent().set(&DataKey::NextId, &0u64);
+        ttl_config::extend_critical_ttl(&env, &DataKey::NextId);
         env.storage().persistent().set(&DataKey::Initialized, &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Initialized);
         env.storage()
             .persistent()
             .set(&DataKey::SchemaVersion, &1u32);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SchemaVersion);
     }
 
     pub fn propose_upgrade(
@@ -331,6 +336,7 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
 
         UpgradeProposed {
             proposal_id,
@@ -401,6 +407,7 @@ impl UpgradeGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Proposal(proposal_id));
 
         UpgradeExecuted {
             proposal_id,

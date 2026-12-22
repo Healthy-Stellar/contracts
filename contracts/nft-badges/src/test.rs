@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, testutils::Events as _, Address, Env, String};
+use soroban_sdk::{testutils::Address as _, testutils::Events as _, Address, Env, String, Symbol, TryFromVal};
 
 fn setup() -> (Env, NftBadgesContractClient<'static>, Address) {
     let env         = Env::default();
@@ -202,9 +202,9 @@ fn mint_event_includes_badge_type() {
         if contract != client.address {
             continue;
         }
-        let (topic0, topic1): (Symbol, Address) = topics.clone().try_into().unwrap();
+        let (topic0, topic1): (Symbol, Address) = <(Symbol, Address)>::try_from_val(&env, &topics).unwrap();
         if topic0 == Symbol::new(&env, "MINT") && topic1 == student {
-            let (event_id, badge_type): (u64, String) = data.try_into().unwrap();
+            let (event_id, badge_type): (u64, String) = <(u64, String)>::try_from_val(&env, &data).unwrap();
             assert_eq!(event_id, id);
             assert_eq!(badge_type, s(&env, "completion"));
             found = true;
@@ -226,9 +226,9 @@ fn revoke_event_includes_reason() {
         if contract != client.address {
             continue;
         }
-        let (topic0, topic1): (Symbol, Address) = topics.clone().try_into().unwrap();
+        let (topic0, topic1): (Symbol, Address) = <(Symbol, Address)>::try_from_val(&env, &topics).unwrap();
         if topic0 == Symbol::new(&env, "REVOKE") && topic1 == student {
-            let (event_id, reason): (u64, String) = data.try_into().unwrap();
+            let (event_id, reason): (u64, String) = <(u64, String)>::try_from_val(&env, &data).unwrap();
             assert_eq!(event_id, id);
             assert_eq!(reason, s(&env, "fraudulent credential"));
             found = true;

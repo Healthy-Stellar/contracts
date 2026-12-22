@@ -184,27 +184,33 @@ pub enum DataKey {
 #[contract]
 pub struct HospitalRegistry;
 
-fn audit_hash<T: ToXdr>(env: &Env, value: &T) -> BytesN<32> {
-    env.crypto().sha256(&value.to_xdr(env)).into()
+fn audit_hash<T: ToXdr + Clone>(env: &Env, value: &T) -> BytesN<32> {
+    env.crypto().sha256(&value.clone().to_xdr(env)).into()
 }
 
 #[contractimpl]
 impl HospitalRegistry {
     fn require_admin_auth(env: &Env) -> Result<Address, ContractError> {
+        let admin_key = DataKey::Admin;
         let admin = env
             .storage()
             .persistent()
-            .get::<_, Address>(&DataKey::Admin)
+            .get::<_, Address>(&admin_key)
             .ok_or(ContractError::NotAuthorized)?;
+        ttl_config::extend_critical_ttl_if_exists(env, &admin_key);
         admin.require_auth();
         Ok(admin)
     }
 
     fn load_hospital(env: &Env, wallet: &Address) -> Result<HospitalData, ContractError> {
-        env.storage()
+        let key = DataKey::Hospital(wallet.clone());
+        let hospital = env
+            .storage()
             .persistent()
-            .get(&DataKey::Hospital(wallet.clone()))
-            .ok_or(ContractError::HospitalNotFound)
+            .get(&key)
+            .ok_or(ContractError::HospitalNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
+        Ok(hospital)
     }
 
     fn assert_active_hospital(env: &Env, wallet: &Address) -> Result<HospitalData, ContractError> {
@@ -245,11 +251,13 @@ impl HospitalRegistry {
             return Ok(());
         }
         // Different caller — check if they are the registered admin.
+        let admin_key = DataKey::Admin;
         if let Some(admin) = env
             .storage()
             .persistent()
-            .get::<_, Address>(&DataKey::Admin)
+            .get::<_, Address>(&admin_key)
         {
+            ttl_config::extend_critical_ttl_if_exists(env, &admin_key);
             if caller == &admin {
                 // Admin override: the hospital must still be registered (but
                 // credential expiry is allowed so the admin can fix things).
@@ -267,12 +275,17 @@ impl HospitalRegistry {
     pub fn __constructor(env: Env, admin: Address) {
         ttl_config::extend_instance_ttl(&env);
         validate_nonzero_address(&admin).expect("admin address must not be zero");
-        env.storage().persistent().set(&DataKey::Admin, &admin);
+        let admin_key = DataKey::Admin;
+        env.storage().persistent().set(&admin_key, &admin);
+        ttl_config::extend_critical_ttl(&env, &admin_key);
     }
 
     /// Return the registered admin address, if any.
     pub fn get_admin(env: Env) -> Option<Address> {
-        env.storage().persistent().get(&DataKey::Admin)
+        let admin_key = DataKey::Admin;
+        let admin = env.storage().persistent().get(&admin_key);
+        ttl_config::extend_critical_ttl_if_exists(&env, &admin_key);
+        admin
     }
 
     fn default_config(env: &Env) -> HospitalConfig {
@@ -318,16 +331,18 @@ impl HospitalRegistry {
         caller.require_auth();
 
         // Only the admin configured at deploy time can change the admin.
+        let admin_key = DataKey::Admin;
         let current_admin: Address = env
             .storage()
             .persistent()
-            .get(&DataKey::Admin)
+            .get(&admin_key)
             .ok_or(ContractError::NotAuthorized)?;
         if caller != current_admin {
             return Err(ContractError::NotAuthorized);
         }
 
-        env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().set(&admin_key, &admin);
+        ttl_config::extend_critical_ttl(&env, &admin_key);
         Ok(())
     }
 
@@ -376,10 +391,12 @@ impl HospitalRegistry {
         };
 
         env.storage().persistent().set(&key, &hospital);
-        env.storage().persistent().set(
-            &DataKey::HospitalConfig(wallet.clone()),
-            &Self::default_config(&env),
-        );
+        ttl_config::extend_critical_ttl(&env, &key);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage()
+            .persistent()
+            .set(&config_key, &Self::default_config(&env));
+        ttl_config::extend_critical_ttl(&env, &config_key);
 
         env.events().publish(
             (symbol_short!("reg_hosp"), wallet),
@@ -395,9 +412,9 @@ impl HospitalRegistry {
 
         let mut hospital = Self::assert_active_hospital(&env, &wallet)?;
         hospital.metadata = metadata;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Hospital(wallet.clone()), &hospital);
+        let key = DataKey::Hospital(wallet.clone());
+        env.storage().persistent().set(&key, &hospital);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("upd_hosp"), wallet),
@@ -417,11 +434,13 @@ impl HospitalRegistry {
         validate_nonzero_address(&admin).map_err(|_| ContractError::InvalidAddress)?;
         validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
 
+        let admin_key = DataKey::Admin;
         let stored_admin: Address = env
             .storage()
             .persistent()
-            .get(&DataKey::Admin)
+            .get(&admin_key)
             .ok_or(ContractError::NotAuthorized)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &admin_key);
         if admin != stored_admin {
             return Err(ContractError::NotAuthorized);
         }
@@ -430,9 +449,9 @@ impl HospitalRegistry {
 
         let mut hospital = Self::load_hospital(&env, &wallet)?;
         hospital.credential.revoked_at = Some(env.ledger().timestamp());
-        env.storage()
-            .persistent()
-            .set(&DataKey::Hospital(wallet.clone()), &hospital);
+        let key = DataKey::Hospital(wallet.clone());
+        env.storage().persistent().set(&key, &hospital);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("rev_hosp"), wallet),
@@ -483,15 +502,15 @@ impl HospitalRegistry {
             return Err(ContractError::ConfigLimitExceeded);
         }
 
+        let config_key = DataKey::HospitalConfig(wallet.clone());
         let old: HospitalConfig = env
             .storage()
             .persistent()
-            .get(&DataKey::HospitalConfig(wallet.clone()))
+            .get(&config_key)
             .unwrap_or_else(|| Self::default_config(&env));
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
 
         Self::emit_audit(
             &env,
@@ -554,10 +573,14 @@ impl HospitalRegistry {
 
     pub fn get_hospital_config(env: Env, wallet: Address) -> Result<HospitalConfig, ContractError> {
         validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        env.storage()
+        let config_key = DataKey::HospitalConfig(wallet);
+        let config = env
+            .storage()
             .persistent()
-            .get(&DataKey::HospitalConfig(wallet))
-            .ok_or(ContractError::HospitalConfigNotFound)
+            .get(&config_key)
+            .ok_or(ContractError::HospitalConfigNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &config_key);
+        Ok(config)
     }
 
     pub fn update_departments(
@@ -580,9 +603,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.departments);
         let new_hash = audit_hash(&env, &departments);
         config.departments = departments;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "departments", old_hash, new_hash);
         Ok(())
     }
@@ -607,9 +630,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.locations);
         let new_hash = audit_hash(&env, &locations);
         config.locations = locations;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "locations", old_hash, new_hash);
         Ok(())
     }
@@ -634,9 +657,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.equipment);
         let new_hash = audit_hash(&env, &equipment);
         config.equipment = equipment;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "equipment", old_hash, new_hash);
         Ok(())
     }
@@ -661,9 +684,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.policies);
         let new_hash = audit_hash(&env, &policies);
         config.policies = policies;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "policies", old_hash, new_hash);
         Ok(())
     }
@@ -688,9 +711,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.alerts);
         let new_hash = audit_hash(&env, &alerts);
         config.alerts = alerts;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "alerts", old_hash, new_hash);
         Ok(())
     }
@@ -715,9 +738,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.insurance_providers);
         let new_hash = audit_hash(&env, &insurance_providers);
         config.insurance_providers = insurance_providers;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "insurance", old_hash, new_hash);
         Ok(())
     }
@@ -736,9 +759,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.billing);
         let new_hash = audit_hash(&env, &billing);
         config.billing = billing;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "billing", old_hash, new_hash);
         Ok(())
     }
@@ -763,9 +786,9 @@ impl HospitalRegistry {
         let old_hash = audit_hash(&env, &config.emergency_protocols);
         let new_hash = audit_hash(&env, &protocols);
         config.emergency_protocols = protocols;
-        env.storage()
-            .persistent()
-            .set(&DataKey::HospitalConfig(wallet.clone()), &config);
+        let config_key = DataKey::HospitalConfig(wallet.clone());
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_critical_ttl(&env, &config_key);
         Self::emit_audit(&env, &caller, "emergency", old_hash, new_hash);
         Ok(())
     }

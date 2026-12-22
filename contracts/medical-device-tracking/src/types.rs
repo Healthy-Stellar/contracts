@@ -26,6 +26,7 @@ pub enum DataKey {
     ProviderRegistry,
     HospitalRegistry,
     RemovingProvider(u64),
+    PatientConsent(Address, Address),
 }
 
 #[contracterror]

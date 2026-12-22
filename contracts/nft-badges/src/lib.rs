@@ -146,7 +146,9 @@ impl NftBadgesContract {
         }
         Self::validate_string(&badge_type, MAX_BADGE_TYPE_LEN)?;
 
-        env.storage().persistent().set(&DataKey::AllowedBadgeType(badge_type.clone()), &true);
+        let type_key = DataKey::AllowedBadgeType(badge_type.clone());
+        env.storage().persistent().set(&type_key, &true);
+        ttl_config::extend_critical_ttl(&env, &type_key);
 
         env.events().publish(
             (symbol_short!("TYPEADD"), admin),
@@ -176,8 +178,10 @@ impl NftBadgesContract {
 
     /// Returns true if `badge_type` is on the admin-managed allow-list.
     pub fn is_allowed_badge_type(env: Env, badge_type: String) -> bool {
+        let key = DataKey::AllowedBadgeType(badge_type);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         env.storage().persistent()
-            .get::<_, bool>(&DataKey::AllowedBadgeType(badge_type))
+            .get::<_, bool>(&key)
             .unwrap_or(false)
     }
 
@@ -345,7 +349,7 @@ impl NftBadgesContract {
     /// Returns all badge IDs owned by `owner`.
     pub fn get_owner_badges(env: Env, owner: Address) -> Vec<u64> {
         env.storage().persistent()
-            .get(&DataKey::OwnerBadges(owner))
+            .get(&key)
             .unwrap_or_else(|| Vec::new(&env))
     }
 }
