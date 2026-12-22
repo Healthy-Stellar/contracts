@@ -98,6 +98,9 @@ pub enum DataKey {
     LatestRawWindow(Address),
     /// Last alert timestamp for (patient, vital_type) — cooldown tracking
     LastAlertTime(Address, Symbol),
+    /// Per-patient index of raw/agg window indices written (used for queries
+    /// and deregistration). Maintained by `record_vital_signs`.
+    PatientWindows(Address),
     /// Bounded per-day index page of raw/agg window indices written for a
     /// patient. Keyed by `(patient, day)` where `day = raw_idx / WINDOW_PAGE_CAPACITY`.
     /// Replaces the unbounded `PatientWindows` vector so each write touches at
@@ -147,6 +150,18 @@ impl WindowPage {
             self.agg_indices.push_back(agg_idx);
         }
     }
+}
+
+/// Per-patient index of raw and aggregate window indices written for a
+/// patient. Maintained by `record_vital_signs` and used for queries and
+/// deregistration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowIndex {
+    /// Distinct `raw_idx` values (= measurement_time / RAW_WINDOW_SECONDS).
+    pub raw_indices: soroban_sdk::Vec<u64>,
+    /// Distinct `agg_idx` values (= measurement_time / AGG_WINDOW_SECONDS).
+    pub agg_indices: soroban_sdk::Vec<u64>,
 }
 
 /// Per-vital running accumulator used while building a daily aggregate.
