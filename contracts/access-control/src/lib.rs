@@ -1485,7 +1485,7 @@ impl AccessControl {
         required_scope: u32,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        if let Some(data) = env
+        let grantee_data: EntityData = env
             .storage()
             .persistent()
             .get(&DataKey::Entity(grantee.clone()))
