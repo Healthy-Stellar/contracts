@@ -2,7 +2,7 @@ use crate::types::{
     AlertThresholds, DataKey, DeviceReading, DeviceRegistration, Error, MonitoringParameters,
     PagedAggResult, PagedRawResult, Range, Severity, VitalAlert, VitalReading, VitalSigns,
     VitalStatistics, VitalsAggregate, WindowIndex, AGG_WINDOW_SECONDS, ALERT_COOLDOWN_SECONDS,
-    MAX_ALERTS_PER_VITAL, PAGE_SIZE, RAW_WINDOW_SECONDS,
+    MAX_ALERTS_PER_VITAL, MAX_BACKFILL, MAX_CLOCK_SKEW, PAGE_SIZE, RAW_WINDOW_SECONDS,
 };
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, String, Symbol, Vec};
 
@@ -50,7 +50,7 @@ impl PatientVitalsContract {
             &recorder,
             measurement_time,
             &vitals,
-        );
+        )?;
 
         Ok(reading_id)
     }
@@ -62,7 +62,20 @@ impl PatientVitalsContract {
         recorder: &Address,
         measurement_time: u64,
         vitals: &VitalSigns,
-    ) -> u64 {
+    ) -> Result<u64, Error> {
+        let now = env.ledger().timestamp();
+
+        // Reject caller-supplied timestamps outside the acceptable clock window.
+        // A future-dated reading must not be able to push `LastAlertTime` ahead
+        // and silence threshold alerts, and a timestamp near u64::MAX must not
+        // overflow the cooldown computation.
+        if measurement_time > now.saturating_add(MAX_CLOCK_SKEW) {
+            return Err(Error::InvalidParameter);
+        }
+        if measurement_time < now.saturating_sub(MAX_BACKFILL) {
+            return Err(Error::InvalidParameter);
+        }
+
         let reading = VitalReading {
             measurement_time,
             vitals: vitals.clone(),
@@ -139,7 +152,7 @@ impl PatientVitalsContract {
         // Evaluate all configured thresholds and emit alerts if breached
         Self::evaluate_thresholds(env, patient_id, measurement_time, vitals);
 
-        reading_id
+        Ok(reading_id)
     }
 
     pub fn set_monitoring_parameters(
@@ -207,7 +220,6 @@ impl PatientVitalsContract {
         device_id: String,
         patient_id: Address,
         device_address: Address,
-        _reading_time: u64,
         readings: Vec<DeviceReading>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
@@ -238,7 +250,7 @@ impl PatientVitalsContract {
                 &device_address,
                 reading.reading_time,
                 &reading.values,
-            );
+            )?;
         }
 
         Ok(())
@@ -592,6 +604,10 @@ impl PatientVitalsContract {
             };
 
             // Cooldown check: suppress duplicate alerts within ALERT_COOLDOWN_SECONDS.
+            // Anchor on the ledger clock (not caller-supplied measurement_time) so a
+            // future-dated reading cannot push `LastAlertTime` ahead and silence
+            // alerts. Use saturating_add so a timestamp near u64::MAX cannot overflow.
+            let now = env.ledger().timestamp();
             let cooldown_key = DataKey::LastAlertTime(patient_id.clone(), vt.clone());
             let last_alert: u64 = env
                 .storage()
@@ -602,14 +618,14 @@ impl PatientVitalsContract {
                 ttl_config::extend_operational_ttl(env, &cooldown_key);
             }
 
-            if measurement_time < last_alert + ALERT_COOLDOWN_SECONDS {
+            if now < last_alert.saturating_add(ALERT_COOLDOWN_SECONDS) {
                 continue; // still within cooldown window
             }
 
-            // Record the alert in the capped ring buffer (#1121).
+            // Record the alert in the capped ring buffer (#1121). alert_time is the
+            // reading time; the cooldown bookkeeping is anchored on the ledger clock.
             Self::store_alert(env, patient_id, vt, value, severity, measurement_time);
-            env.storage().persistent().set(&cooldown_key, &measurement_time);
-            ttl_config::extend_operational_ttl(env, &cooldown_key);
+            env.storage().persistent().set(&cooldown_key, &now);
 
             env.events().publish(
                 (symbol_short!("vt_alert"), patient_id.clone(), vt.clone()),

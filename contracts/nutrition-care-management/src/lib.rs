@@ -263,7 +263,7 @@ impl NutritionCareContract {
         fluid_restriction_ml: Option<u32>,
         calorie_target: Option<u32>,
         special_instructions: Option<String>,
-    ) -> Result<u64, Error> {
+    ) -> Result<Option<u64>, Error> {
         ttl_config::extend_instance_ttl(&env);
         ordering_provider.require_auth();
 
@@ -289,7 +289,7 @@ impl NutritionCareContract {
                                 (Symbol::new(&env, "diet_contraindication_alert"),),
                                 (diet_type, med, patient_id.clone()),
                             );
-                            return Err(Error::DietContraindicatedWithMedication);
+                            return Ok(None);
                         }
                     }
                 }
@@ -321,7 +321,7 @@ impl NutritionCareContract {
             (order_id, patient_id, ordering_provider),
         );
 
-        Ok(order_id)
+        Ok(Some(order_id))
     }
 
     // ------------------------------------------------------------------

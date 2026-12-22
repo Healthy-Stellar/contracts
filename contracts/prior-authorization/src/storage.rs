@@ -293,19 +293,12 @@ pub fn update_reviewer_case_count(
         .ok_or(crate::types::Error::ReviewerNotFound)?;
 
     if delta > 0 {
-        let new_cases = reviewer
-            .current_cases
-            .checked_add(delta as u32)
-            .ok_or(crate::types::Error::SLAViolation)?;
-        if new_cases > reviewer.max_cases {
-            return Err(crate::types::Error::SLAViolation);
+        if reviewer.current_cases + delta as u32 > reviewer.max_cases {
+            return Err(crate::types::Error::ArithmeticOverflow);
         }
-        reviewer.current_cases = new_cases;
-    } else if delta < 0 {
-        let decrement = delta.unsigned_abs();
-        reviewer.current_cases = reviewer.current_cases.saturating_sub(decrement);
     }
 
-    save_reviewer(env, &reviewer);
+    reviewer.current_cases = (reviewer.current_cases as i32 + delta).max(0) as u32;
+    save_reviewer(env, reviewer_id, &reviewer);
     Ok(())
 }

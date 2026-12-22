@@ -2986,11 +2986,11 @@ fn test_single_use_link_works_once() {
 
     let token = client.create_share_link(&patient, &0u64, &1u32, &2000u64);
 
-    // First use succeeds
-    let record = client.use_share_link(&token);
+    // First use succeeds — link is removed when uses reach zero.
+    let record = client.use_share_link(&token).unwrap();
     assert_eq!(record.record_type, Symbol::new(&env, "LAB"));
 
-    // Second use fails — token exhausted
+    // Second use fails — link was removed after exhaustion.
     let result = client.try_use_share_link(&token);
     assert!(matches!(result, Err(Ok(ContractError::InvalidToken))));
 }
@@ -3005,13 +3005,13 @@ fn test_multi_use_link_decrements_and_exhausts() {
 
     let token = client.create_share_link(&patient, &0u64, &3u32, &9000u64);
 
-    // Three successful uses
+    // Three successful uses — link is removed when uses reach zero.
     for _ in 0..3 {
-        let record = client.use_share_link(&token);
+        let record = client.use_share_link(&token).unwrap();
         assert_eq!(record.record_type, Symbol::new(&env, "LAB"));
     }
 
-    // Fourth use fails
+    // Fourth use fails — link was removed after exhaustion.
     let result = client.try_use_share_link(&token);
     assert!(matches!(result, Err(Ok(ContractError::InvalidToken))));
 }
@@ -3031,7 +3031,8 @@ fn test_expired_token_returns_invalid_token() {
     env.ledger().set_timestamp(1501);
 
     let result = client.try_use_share_link(&token);
-    assert!(matches!(result, Err(Ok(ContractError::InvalidToken))));
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap(), None);
 }
 
 #[test]
@@ -3099,14 +3100,20 @@ fn test_two_links_for_same_record_are_independent() {
     // Tokens must differ (different nonces)
     assert_ne!(token_a, token_b);
 
-    // Exhaust token_a
-    client.use_share_link(&token_a);
-    assert!(client.try_use_share_link(&token_a).is_err());
+    // Exhaust token_a — link removed when uses reach zero.
+    client.use_share_link(&token_a).unwrap();
+    assert!(matches!(
+        client.try_use_share_link(&token_a),
+        Err(Ok(ContractError::InvalidToken))
+    ));
 
     // token_b still has 2 uses
-    client.use_share_link(&token_b);
-    client.use_share_link(&token_b);
-    assert!(client.try_use_share_link(&token_b).is_err());
+    client.use_share_link(&token_b).unwrap();
+    client.use_share_link(&token_b).unwrap();
+    assert!(matches!(
+        client.try_use_share_link(&token_b),
+        Err(Ok(ContractError::InvalidToken))
+    ));
 }
 
 #[test]
@@ -3187,11 +3194,11 @@ fn test_concurrent_single_use_link_only_one_succeeds() {
     let token = client.create_share_link(&patient, &0u64, &1u32, &2000u64);
 
     // First redemption — represents the winning transaction in the race.
-    let record = client.use_share_link(&token);
+    let record = client.use_share_link(&token).unwrap();
     assert_eq!(record.record_type, Symbol::new(&env, "LAB"));
 
     // Second redemption — represents the losing transaction; the token was
-    // removed atomically after the first use so this must fail.
+    // removed after the first use so this must fail.
     let result = client.try_use_share_link(&token);
     assert!(
         matches!(result, Err(Ok(ContractError::InvalidToken))),
@@ -3212,13 +3219,13 @@ fn test_concurrent_two_use_link_third_call_fails() {
     let token = client.create_share_link(&patient, &0u64, &2u32, &5000u64);
 
     // First and second callers both succeed.
-    let record1 = client.use_share_link(&token);
+    let record1 = client.use_share_link(&token).unwrap();
     assert_eq!(record1.record_type, Symbol::new(&env, "LAB"));
 
-    let record2 = client.use_share_link(&token);
+    let record2 = client.use_share_link(&token).unwrap();
     assert_eq!(record2.record_type, Symbol::new(&env, "LAB"));
 
-    // Third caller loses — link is exhausted.
+    // Third caller loses — link is exhausted and removed.
     let result = client.try_use_share_link(&token);
     assert!(
         matches!(result, Err(Ok(ContractError::InvalidToken))),

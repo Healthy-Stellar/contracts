@@ -842,7 +842,7 @@ fn test_track_usage_not_approved_fails() {
 }
 
 #[test]
-fn test_track_usage_expired_fails() {
+fn test_track_usage_expired_marks_status_expired() {
     let (env, provider, patient, insurer) = setup();
     env.ledger().with_mut(|li| li.timestamp = 1_000_000);
 
@@ -866,8 +866,13 @@ fn test_track_usage_expired_fails() {
     // Advance time past expiry
     env.ledger().with_mut(|li| li.timestamp = 2_000_000);
 
+    // Tracking usage on an expired authorization returns Ok (status save persists).
     let result = client.try_track_authorization_usage(&id, &provider, &1u32, &2_000_000u64);
-    assert!(result.is_err());
+    assert!(result.is_ok(), "expired authorization tracking must return Ok");
+
+    // The authorization status must now be Expired.
+    let info = client.get_authorization_status(&id, &provider).unwrap();
+    assert!(matches!(info.status, AuthStatus::Expired));
 }
 
 // -----------------------------------------------------------------------

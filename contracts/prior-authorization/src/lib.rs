@@ -827,8 +827,7 @@ impl PriorAuthorizationContract {
             if env.ledger().timestamp() > valid_until {
                 req.status = AuthStatus::Expired;
                 save_auth_request(&env, &req);
-                ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
-                return Err(Error::AuthorizationExpired);
+                return Ok(());
             }
         }
 

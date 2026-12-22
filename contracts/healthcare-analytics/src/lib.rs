@@ -742,7 +742,7 @@ impl HealthcareAnalytics {
         if env.ledger().timestamp() > expiry {
             env.storage().instance().remove(&DataKey::PendingAdmin);
             env.storage().instance().remove(&DataKey::RotationExpiry);
-            return Err(Error::RotationExpired);
+            return Ok(());
         }
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.storage().instance().remove(&DataKey::PendingAdmin);
