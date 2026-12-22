@@ -95,6 +95,7 @@ impl DoctorRegistry {
     pub fn __constructor(env: Env, admin: Address) {
         validate_nonzero_address(&admin).expect("admin address must not be zero");
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
     }
 
     /// Create a new doctor profile with basic information and institution association.
@@ -136,6 +137,7 @@ impl DoctorRegistry {
         };
 
         env.storage().persistent().set(&key, &doctor_profile);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events()
             .publish((symbol_short!("crt_doc"), wallet), symbol_short!("success"));
@@ -173,6 +175,7 @@ impl DoctorRegistry {
         doctor_profile.specialization = specialization;
         doctor_profile.metadata = metadata;
         env.storage().persistent().set(&key, &doctor_profile);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events()
             .publish((symbol_short!("upd_doc"), wallet), symbol_short!("success"));
@@ -210,6 +213,7 @@ impl DoctorRegistry {
         doctor_profile.name = name.clone();
         doctor_profile.institution_wallet = institution_wallet.clone();
         env.storage().persistent().set(&key, &doctor_profile);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("upd_prof"), wallet),
@@ -222,10 +226,13 @@ impl DoctorRegistry {
     pub fn get_doctor_profile(env: Env, wallet: Address) -> Result<DoctorProfileData, Error> {
         validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         let key = DataKey::Doctor(wallet);
-        env.storage()
+        let profile = env
+            .storage()
             .persistent()
             .get(&key)
-            .ok_or(Error::ProfileNotFound)
+            .ok_or(Error::ProfileNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(profile)
     }
 
     /// Deactivate a doctor profile.
@@ -269,6 +276,7 @@ impl DoctorRegistry {
             at: now,
         });
         env.storage().persistent().set(&key, &doctor_profile);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("deact_doc"), wallet),
@@ -315,6 +323,7 @@ impl DoctorRegistry {
             at: now,
         });
         env.storage().persistent().set(&key, &doctor_profile);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("react_doc"), wallet),
@@ -333,6 +342,7 @@ impl DoctorRegistry {
             .persistent()
             .get(&key)
             .ok_or(Error::ProfileNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         Ok(profile.status_history)
     }
 
@@ -346,6 +356,7 @@ impl DoctorRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::PendingAdmin, &new_admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PendingAdmin);
 
         env.events()
             .publish((symbol_short!("prop_adm"), admin), new_admin);
@@ -371,6 +382,7 @@ impl DoctorRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::Admin, &new_admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().remove(&DataKey::PendingAdmin);
 
         env.events()
@@ -381,10 +393,13 @@ impl DoctorRegistry {
 
     /// Return the current admin address.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
-        env.storage()
+        let admin: Address = env
+            .storage()
             .persistent()
             .get(&DataKey::Admin)
-            .ok_or(Error::Unauthorized)
+            .ok_or(Error::Unauthorized)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Admin);
+        Ok(admin)
     }
 
     /// Check if a doctor is registered and active.
@@ -397,6 +412,7 @@ impl DoctorRegistry {
         }
         let key = DataKey::Doctor(wallet);
         if let Some(profile) = env.storage().persistent().get::<DataKey, DoctorProfileData>(&key) {
+            ttl_config::extend_critical_ttl_if_exists(&env, &key);
             profile.active
         } else {
             false
@@ -425,6 +441,7 @@ fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
     if configured != *admin {
         return Err(Error::Unauthorized);
     }
+    ttl_config::extend_critical_ttl_if_exists(env, &DataKey::Admin);
     Ok(())
 }
 

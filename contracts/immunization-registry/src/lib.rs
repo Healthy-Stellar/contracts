@@ -168,22 +168,24 @@ impl ImmunizationRegistry {
             .instance()
             .set(&DataKey::ImmunizationCounter, &new_id);
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::ImmunizationRecord(new_id), &record);
+        let record_key = DataKey::ImmunizationRecord(new_id);
+        env.storage().persistent().set(&record_key, &record);
+        ttl_config::extend_critical_ttl(&env, &record_key);
 
+        let patient_records_key = DataKey::PatientImmunizations(record.patient_id.clone());
         let mut patient_records: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientImmunizations(record.patient_id.clone()))
+            .get(&patient_records_key)
             .unwrap_or(Vec::new(&env));
         patient_records.push_back(new_id);
-        env.storage().persistent().set(
-            &DataKey::PatientImmunizations(record.patient_id.clone()),
-            &patient_records,
-        );
+        env.storage()
+            .persistent()
+            .set(&patient_records_key, &patient_records);
+        ttl_config::extend_critical_ttl(&env, &patient_records_key);
 
         env.storage().persistent().set(&dose_key, &new_id);
+        ttl_config::extend_critical_ttl(&env, &dose_key);
         if has_override {
             // Audit trail for out-of-sequence doses (ids only).
             env.events()
@@ -197,39 +199,46 @@ impl ImmunizationRegistry {
                     administration_date: record.administration_date,
                 },
             );
+            ttl_config::extend_critical_ttl(&env, &last_key);
         }
 
         // Per-lot index: one entry per dose plus a distinct-patient index, so
         // each write touches a constant number of ledger entries regardless
         // of lot size.
         let lot = record.lot_number.clone();
+        let lot_count_key = DataKey::LotCount(lot.clone());
         let lot_count: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::LotCount(lot.clone()))
+            .get(&lot_count_key)
             .unwrap_or(0);
+        let lot_dose_key = DataKey::LotDose(lot.clone(), lot_count);
+        env.storage().persistent().set(&lot_dose_key, &new_id);
+        ttl_config::extend_critical_ttl(&env, &lot_dose_key);
         env.storage()
             .persistent()
-            .set(&DataKey::LotDose(lot.clone(), lot_count), &new_id);
-        env.storage()
-            .persistent()
-            .set(&DataKey::LotCount(lot.clone()), &(lot_count + 1));
+            .set(&lot_count_key, &(lot_count + 1));
+        ttl_config::extend_critical_ttl(&env, &lot_count_key);
 
         let lot_patient_key = DataKey::LotPatient(lot.clone(), record.patient_id.clone());
         if !env.storage().persistent().has(&lot_patient_key) {
             env.storage().persistent().set(&lot_patient_key, &true);
+            ttl_config::extend_critical_ttl(&env, &lot_patient_key);
+            let lot_patient_count_key = DataKey::LotPatientCount(lot.clone());
             let patient_count: u64 = env
                 .storage()
                 .persistent()
-                .get(&DataKey::LotPatientCount(lot.clone()))
+                .get(&lot_patient_count_key)
                 .unwrap_or(0);
-            env.storage().persistent().set(
-                &DataKey::LotPatientAt(lot.clone(), patient_count),
-                &record.patient_id,
-            );
+            let lot_patient_at_key = DataKey::LotPatientAt(lot.clone(), patient_count);
             env.storage()
                 .persistent()
-                .set(&DataKey::LotPatientCount(lot), &(patient_count + 1));
+                .set(&lot_patient_at_key, &record.patient_id);
+            ttl_config::extend_critical_ttl(&env, &lot_patient_at_key);
+            env.storage()
+                .persistent()
+                .set(&lot_patient_count_key, &(patient_count + 1));
+            ttl_config::extend_critical_ttl(&env, &lot_patient_count_key);
         }
 
         env.events().publish(
@@ -260,11 +269,13 @@ impl ImmunizationRegistry {
         Self::require_regulator(&env, &requester)?;
         let lot = normalize_lot(&env, &lot_number)?;
 
+        let lot_patient_count_key = DataKey::LotPatientCount(lot.clone());
         let total: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::LotPatientCount(lot.clone()))
+            .get(&lot_patient_count_key)
             .unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(&env, &lot_patient_count_key);
         let limit = if limit == 0 || limit > MAX_LOT_PAGE {
             MAX_LOT_PAGE
         } else {
@@ -275,11 +286,13 @@ impl ImmunizationRegistry {
         let mut patients: Vec<Address> = Vec::new(&env);
         let mut i = cursor;
         while i < end {
+            let lot_patient_at_key = DataKey::LotPatientAt(lot.clone(), i);
             if let Some(patient) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, Address>(&DataKey::LotPatientAt(lot.clone(), i))
+                .get::<DataKey, Address>(&lot_patient_at_key)
             {
+                ttl_config::extend_critical_ttl_if_exists(&env, &lot_patient_at_key);
                 patients.push_back(patient);
             }
             i += 1;
@@ -296,11 +309,10 @@ impl ImmunizationRegistry {
     ) -> Result<u64, Error> {
         Self::require_regulator(&env, &requester)?;
         let lot = normalize_lot(&env, &lot_number)?;
-        Ok(env
-            .storage()
-            .persistent()
-            .get(&DataKey::LotPatientCount(lot))
-            .unwrap_or(0))
+        let key = DataKey::LotPatientCount(lot);
+        let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(count)
     }
 
     /// Number of doses administered from `lot_number`. Regulator only.
@@ -311,11 +323,10 @@ impl ImmunizationRegistry {
     ) -> Result<u64, Error> {
         Self::require_regulator(&env, &requester)?;
         let lot = normalize_lot(&env, &lot_number)?;
-        Ok(env
-            .storage()
-            .persistent()
-            .get(&DataKey::LotCount(lot))
-            .unwrap_or(0))
+        let key = DataKey::LotCount(lot);
+        let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(count)
     }
 
     fn require_regulator(env: &Env, requester: &Address) -> Result<(), Error> {
@@ -342,11 +353,13 @@ impl ImmunizationRegistry {
         ttl_config::extend_instance_ttl(&env);
         reporter.require_auth();
 
+        let record_key = DataKey::ImmunizationRecord(immunization_id);
         let record: VaccineRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::ImmunizationRecord(immunization_id))
+            .get(&record_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
 
         let regulator: Option<Address> = env.storage().instance().get(&DataKey::Regulator);
         let authorized = reporter == record.provider_id
@@ -363,15 +376,17 @@ impl ImmunizationRegistry {
             onset_date,
         };
 
+        let adverse_events_key = DataKey::AdverseEvents(immunization_id);
         let mut events: Vec<AdverseEvent> = env
             .storage()
             .persistent()
-            .get(&DataKey::AdverseEvents(immunization_id))
+            .get(&adverse_events_key)
             .unwrap_or(Vec::new(&env));
         events.push_back(event);
         env.storage()
             .persistent()
-            .set(&DataKey::AdverseEvents(immunization_id), &events);
+            .set(&adverse_events_key, &events);
+        ttl_config::extend_critical_ttl(&env, &adverse_events_key);
 
         env.events().publish(
             (symbol_short!("adv_event"), immunization_id, reporter),
@@ -391,19 +406,19 @@ impl ImmunizationRegistry {
             return Err(Error::NotAuthorized);
         }
 
+        let patient_immunizations_key = DataKey::PatientImmunizations(patient_id);
         let record_ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientImmunizations(patient_id))
+            .get(&patient_immunizations_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &patient_immunizations_key);
 
         let mut history: Vec<VaccineRecord> = Vec::new(&env);
         for id in record_ids {
-            if let Some(record) = env
-                .storage()
-                .persistent()
-                .get(&DataKey::ImmunizationRecord(id))
-            {
+            let record_key = DataKey::ImmunizationRecord(id);
+            if let Some(record) = env.storage().persistent().get(&record_key) {
+                ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
                 history.push_back(record);
             }
         }
@@ -428,16 +443,15 @@ impl ImmunizationRegistry {
             schedule_hash,
         };
 
+        let series_key = DataKey::PatientVaccineSeries(patient_id.clone());
         let mut series_list: Vec<VaccineSeries> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientVaccineSeries(patient_id.clone()))
+            .get(&series_key)
             .unwrap_or(Vec::new(&env));
         series_list.push_back(series);
-        env.storage().persistent().set(
-            &DataKey::PatientVaccineSeries(patient_id.clone()),
-            &series_list,
-        );
+        env.storage().persistent().set(&series_key, &series_list);
+        ttl_config::extend_critical_ttl(&env, &series_key);
 
         env.events().publish(
             (symbol_short!("vac_ser"), patient_id, cvx_code),
@@ -462,17 +476,21 @@ impl ImmunizationRegistry {
         // for that series (matched by a heuristic, like cvx_code or sequence counting).
         // A simple approach is returning series that have doses_required > currently administered doses.
 
+        let series_key = DataKey::PatientVaccineSeries(patient_id.clone());
         let series_list: Vec<VaccineSeries> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientVaccineSeries(patient_id.clone()))
+            .get(&series_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &series_key);
 
+        let patient_immunizations_key = DataKey::PatientImmunizations(patient_id.clone());
         let record_ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientImmunizations(patient_id.clone()))
+            .get(&patient_immunizations_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &patient_immunizations_key);
 
         let mut due_series: Vec<VaccineSeries> = Vec::new(&env);
 
@@ -482,11 +500,13 @@ impl ImmunizationRegistry {
             // are counted correctly.
             let mut administered_doses = 0;
             for id in record_ids.clone() {
+                let record_key = DataKey::ImmunizationRecord(id);
                 if let Some(record) = env
                     .storage()
                     .persistent()
-                    .get::<DataKey, VaccineRecord>(&DataKey::ImmunizationRecord(id))
+                    .get::<DataKey, VaccineRecord>(&record_key)
                 {
+                    ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
                     if record.cvx_code == series.cvx_code {
                         administered_doses += 1;
                     }

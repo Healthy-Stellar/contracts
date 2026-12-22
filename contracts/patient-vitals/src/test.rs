@@ -6,7 +6,7 @@ use crate::types::{
     AlertThresholds, DeviceReading, Range, Severity, VitalSigns, ALERT_COOLDOWN_SECONDS,
 };
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
     Address, Env, IntoVal, String, Symbol, Vec,
 };
 
@@ -14,6 +14,7 @@ use soroban_sdk::{
 fn test_record_vital_signs() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_672_531_200);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -43,7 +44,7 @@ fn test_record_vital_signs() {
         &3600,
     );
 
-    let result = client.record_vital_signs(&patient_id, &provider_id, &1672531200, &vitals);
+    let result = client.record_vital_signs(&patient_id, &provider_id, &1_672_531_200, &vitals);
     assert_eq!(result, 1);
 
     // Patient reads their own trends.
@@ -101,6 +102,7 @@ fn test_set_monitoring_parameters() {
 fn test_device_registration_and_reading() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_672_531_200);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -133,7 +135,7 @@ fn test_device_registration_and_reading() {
         },
     });
 
-    client.submit_device_reading(&device_id, &patient_id, &device_address, &1672531200, &readings);
+        client.submit_device_reading(&device_id, &patient_id, &device_address, &readings);
 
     // Verify trends to see the reading was added
     let trends =
@@ -146,6 +148,7 @@ fn test_device_registration_and_reading() {
 fn test_submit_device_reading_device_auth() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_672_531_200);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -180,7 +183,7 @@ fn test_submit_device_reading_device_auth() {
     });
 
     // Device submits via its own auth (not patient auth)
-    client.submit_device_reading(&device_id, &patient_id, &device_address, &1672531200, &readings);
+        client.submit_device_reading(&device_id, &patient_id, &device_address, &readings);
 
     // Verify the reading was added
     let trends =
@@ -195,6 +198,7 @@ fn test_submit_device_reading_device_auth() {
 fn test_submit_device_reading_patient_fallback() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_672_531_200);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -229,7 +233,7 @@ fn test_submit_device_reading_patient_fallback() {
     });
 
     // Patient can submit on device's behalf via fallback auth
-    client.submit_device_reading(&device_id, &patient_id, &device_address, &1672531200, &readings);
+        client.submit_device_reading(&device_id, &patient_id, &device_address, &readings);
 
     // Verify the reading was added
     let trends =
@@ -241,6 +245,7 @@ fn test_submit_device_reading_patient_fallback() {
 fn test_submit_device_reading_unregistered_device_fails() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_672_531_200);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -265,7 +270,7 @@ fn test_submit_device_reading_unregistered_device_fails() {
     });
 
     // Attempt to submit with an unregistered device should fail
-    let result = client.try_submit_device_reading(&device_id, &patient_id, &unregistered_device, &1672531200, &readings);
+    let result = client.try_submit_device_reading(&device_id, &patient_id, &unregistered_device, &readings);
     assert_eq!(result, Err(Ok(crate::types::Error::NotFound)));
 }
 
@@ -293,6 +298,7 @@ fn test_trigger_vital_alert() {
 fn test_calculate_vital_statistics() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(3_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -311,7 +317,7 @@ fn test_calculate_vital_statistics() {
         blood_glucose: None,
         weight: None,
     };
-    client.record_vital_signs(&patient_id, &patient_id, &1000, &vitals);
+    client.record_vital_signs(&patient_id, &patient_id, &1_000, &vitals);
 
     vitals.heart_rate = Some(80);
     client.record_vital_signs(&patient_id, &patient_id, &2000, &vitals);
@@ -353,6 +359,8 @@ fn setup_heart_rate_thresholds(client: &PatientVitalsContractClient, patient_id:
 fn test_threshold_breach_creates_alert() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
+
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
     let patient_id = Address::generate(&env);
@@ -383,6 +391,8 @@ fn test_threshold_breach_creates_alert() {
 fn test_critical_threshold_severity() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(2_000_000);
+
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
     let patient_id = Address::generate(&env);
@@ -411,6 +421,8 @@ fn test_critical_threshold_severity() {
 fn test_normal_reading_no_alert() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(3_000_000);
+
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
     let patient_id = Address::generate(&env);
@@ -439,6 +451,8 @@ fn test_normal_reading_no_alert() {
 fn test_cooldown_suppresses_duplicate_alert() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(5_000_000);
+
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
     let patient_id = Address::generate(&env);
@@ -471,6 +485,8 @@ fn test_cooldown_suppresses_duplicate_alert() {
 fn test_alert_after_cooldown_expires() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(6_000_000);
+
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
     let patient_id = Address::generate(&env);
@@ -488,14 +504,147 @@ fn test_alert_after_cooldown_expires() {
         weight: None,
     };
     let t0: u64 = 6_000_000;
+    env.ledger().set_timestamp(t0);
     client.record_vital_signs(&patient_id, &patient_id, &t0, &vitals);
-    // After cooldown expires a new alert must be created.
+    // After cooldown expires a new alert must be created. Cooldown is anchored
+    // on the ledger clock, so advance it past the cooldown window.
     let t1 = t0 + ALERT_COOLDOWN_SECONDS;
+    env.ledger().set_timestamp(t1);
     client.record_vital_signs(&patient_id, &patient_id, &t1, &vitals);
 
     let alerts = client.get_alerts(&patient_id, &patient_id, &Symbol::new(&env, "heart_rate"));
     assert_eq!(alerts.len(), 2, "new alert must be created after cooldown expires");
     assert_eq!(alerts.get(1).unwrap().alert_time, t1);
+}
+
+/// A future-dated reading (measurement_time well ahead of the ledger clock)
+/// must be rejected so it cannot push `LastAlertTime` forward and silence
+/// threshold alerts.
+#[test]
+fn test_future_dated_reading_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let now: u64 = 1_000_000;
+    env.ledger().set_timestamp(now);
+
+    let contract_id = env.register(PatientVitalsContract, ());
+    let client = PatientVitalsContractClient::new(&env, &contract_id);
+    let patient_id = Address::generate(&env);
+
+    setup_heart_rate_thresholds(&client, &patient_id, &env);
+
+    let vitals = VitalSigns {
+        heart_rate: Some(135),
+        blood_pressure_systolic: None,
+        blood_pressure_diastolic: None,
+        temperature: None,
+        respiratory_rate: None,
+        oxygen_saturation: None,
+        blood_glucose: None,
+        weight: None,
+    };
+    // 10 years in the future — far beyond MAX_CLOCK_SKEW.
+    let future = now + 10 * 365 * 24 * 3600;
+    let result = client
+        .try_record_vital_signs(&patient_id, &patient_id, &future, &vitals);
+    assert!(
+        result.is_err(),
+        "future-dated reading must be rejected"
+    );
+    assert_eq!(
+        result,
+        Err(Ok(crate::types::Error::InvalidParameter)),
+        "future-dated reading must be InvalidParameter"
+    );
+}
+
+/// A critical reading `ALERT_COOLDOWN_SECONDS + 1` after a previous alert must
+/// raise a new alert (cooldown anchored on the ledger clock, not reading time).
+#[test]
+fn test_critical_reading_after_cooldown_raises_new_alert() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let now: u64 = 1_000_000;
+    env.ledger().set_timestamp(now);
+
+    let contract_id = env.register(PatientVitalsContract, ());
+    let client = PatientVitalsContractClient::new(&env, &contract_id);
+    let patient_id = Address::generate(&env);
+
+    setup_heart_rate_thresholds(&client, &patient_id, &env);
+
+    let vitals = VitalSigns {
+        heart_rate: Some(135), // >= critical_high=130 → CriticalHigh
+        blood_pressure_systolic: None,
+        blood_pressure_diastolic: None,
+        temperature: None,
+        respiratory_rate: None,
+        oxygen_saturation: None,
+        blood_glucose: None,
+        weight: None,
+    };
+    // First breach — alert created, LastAlertTime anchored to ledger `now`.
+    client.record_vital_signs(&patient_id, &patient_id, &now, &vitals);
+
+    // Advance the ledger clock past the cooldown window.
+    env.ledger().set_timestamp(now + ALERT_COOLDOWN_SECONDS + 1);
+
+    let vitals2 = VitalSigns {
+        heart_rate: Some(135),
+        blood_pressure_systolic: None,
+        blood_pressure_diastolic: None,
+        temperature: None,
+        respiratory_rate: None,
+        oxygen_saturation: None,
+        blood_glucose: None,
+        weight: None,
+    };
+    client.record_vital_signs(&patient_id, &patient_id, &(now + ALERT_COOLDOWN_SECONDS + 1), &vitals2);
+
+    let alerts = client.get_alerts(&patient_id, &patient_id, &Symbol::new(&env, "heart_rate"));
+    assert_eq!(
+        alerts.len(),
+        2,
+        "critical reading after cooldown must raise a new alert"
+    );
+}
+
+/// measurement_time = u64::MAX must return an error and must not panic
+/// (overflow-checks = true; cooldown uses saturating_add).
+#[test]
+fn test_u64_max_timestamp_does_not_panic() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let now: u64 = 1_000_000;
+    env.ledger().set_timestamp(now);
+
+    let contract_id = env.register(PatientVitalsContract, ());
+    let client = PatientVitalsContractClient::new(&env, &contract_id);
+    let patient_id = Address::generate(&env);
+
+    setup_heart_rate_thresholds(&client, &patient_id, &env);
+
+    let vitals = VitalSigns {
+        heart_rate: Some(135),
+        blood_pressure_systolic: None,
+        blood_pressure_diastolic: None,
+        temperature: None,
+        respiratory_rate: None,
+        oxygen_saturation: None,
+        blood_glucose: None,
+        weight: None,
+    };
+    let result = client
+        .try_record_vital_signs(&patient_id, &patient_id, &u64::MAX, &vitals);
+    assert!(
+        result.is_err(),
+        "u64::MAX measurement_time must be rejected, not panic"
+    );
+    assert_eq!(
+        result,
+        Err(Ok(crate::types::Error::InvalidParameter)),
+        "u64::MAX measurement_time must be InvalidParameter"
+    );
 }
 
 // ── #638 regression: deregister purges all window buckets ────────────────────
@@ -507,6 +656,7 @@ fn test_alert_after_cooldown_expires() {
 fn test_deregister_purges_raw_and_agg_windows() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(90_000);
 
     let contract_id = env.register_contract(None, PatientVitalsContract);
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -594,6 +744,7 @@ fn test_deregister_patient_with_no_vitals() {
 fn test_deregister_patient_clears_vitals_history() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -670,6 +821,7 @@ fn test_deregister_patient_clears_alerts() {
 fn test_unauthorized_address_cannot_read_vital_trends() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -707,6 +859,7 @@ fn test_unauthorized_address_cannot_read_vital_trends() {
 fn test_unauthorized_address_cannot_read_vital_statistics() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -741,6 +894,7 @@ fn test_unauthorized_address_cannot_read_vital_statistics() {
 fn test_unauthorized_address_cannot_read_alerts() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -775,6 +929,7 @@ fn test_unauthorized_address_cannot_read_alerts() {
 fn test_authorized_provider_can_read_alerts() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -1056,6 +1211,7 @@ fn test_patient_can_trigger_own_vital_alert() {
 fn test_issue_1005_record_vital_signs_authorization() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_003_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -1118,7 +1274,6 @@ fn test_issue_1005_record_vital_signs_authorization() {
         &String::from_str(&env, "PULSE_01"),
         &patient_id,
         &device_address,
-        &1_003_000,
         &dev_readings,
     );
 
@@ -1135,6 +1290,7 @@ fn test_issue_1005_record_vital_signs_authorization() {
 fn test_unauthorized_address_cannot_read_raw_window_page() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -1168,6 +1324,7 @@ fn test_unauthorized_address_cannot_read_raw_window_page() {
 fn test_unauthorized_address_cannot_read_aggregate_page() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -1201,6 +1358,7 @@ fn test_unauthorized_address_cannot_read_aggregate_page() {
 fn test_authorized_provider_can_read_window_pages() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(1_000_000);
 
     let contract_id = env.register(PatientVitalsContract, ());
     let client = PatientVitalsContractClient::new(&env, &contract_id);
@@ -1232,7 +1390,8 @@ fn test_authorized_provider_can_read_window_pages() {
     let raw = client.get_raw_window_page(&provider_id, &patient_id, &(1_000_000 / 3600), &0u32);
     assert!(!raw.readings.is_empty(), "authorized provider must read raw window page");
 
-    let agg = client.get_aggregate_page(&provider_id, &patient_id, &0u64, &0u64, &0u32);
+    let agg_idx = 1_000_000 / 86400;
+    let agg = client.get_aggregate_page(&provider_id, &patient_id, &agg_idx, &agg_idx, &0u32);
     assert!(!agg.aggregates.is_empty(), "authorized provider must read aggregate page");
 }
 
