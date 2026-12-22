@@ -273,6 +273,18 @@ jobs:
           fi
           echo "No truncation markers found."
 
+  api-surface-check:
+    name: API Surface Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for duplicate public contract functions
+        run: bash scripts/check-api-surface.sh
+
   api-surface-diff:
     name: API Surface Diff
     runs-on: ubuntu-latest
@@ -283,63 +295,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Extract pub fn names from #[contractimpl] blocks
+      - name: Check API surface (duplicates and removals)
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
-          BASE_REF="origin/${{ github.base_ref }}"
           git fetch origin "${{ github.base_ref }}" --depth=1 || true
-
-          extract() {
-            # $1 = git ref (or empty for working tree)
-            if [ -n "$1" ]; then
-              git ls-tree -r --name-only "$1" -- contracts/ | grep -E 'src/.*\.rs$' | while read -r f; do
-                git show "$1:$f" 2>/dev/null | awk -v file="$f" '
-                  /#\[contractimpl\]/ { in_impl=1; next }
-                  in_impl && /^[[:space:]]*pub fn / {
-                    line=$0
-                    sub(/^[[:space:]]*pub fn /, "", line)
-                    sub(/[^A-Za-z0-9_].*$/, "", line)
-                    print file ":" line
-                  }
-                  in_impl && /^}/ { in_impl=0 }
-                '
-              done
-            else
-              find contracts -type f -path '*/src/*.rs' | while read -r f; do
-                awk -v file="$f" '
-                  /#\[contractimpl\]/ { in_impl=1; next }
-                  in_impl && /^[[:space:]]*pub fn / {
-                    line=$0
-                    sub(/^[[:space:]]*pub fn /, "", line)
-                    sub(/[^A-Za-z0-9_].*$/, "", line)
-                    print file ":" line
-                  }
-                  in_impl && /^}/ { in_impl=0 }
-                ' "$f"
-              done
-            fi
-          }
-
-          extract "$BASE_REF" | sort -u > /tmp/base_api.txt
-          extract "" | sort -u > /tmp/pr_api.txt
-
-          echo "Base API surface:"; cat /tmp/base_api.txt
-          echo "PR API surface:"; cat /tmp/pr_api.txt
-
-          REMOVED=$(comm -23 /tmp/base_api.txt /tmp/pr_api.txt || true)
-          if [ -n "$REMOVED" ]; then
-            echo "::warning::Public functions removed from #[contractimpl] blocks:"
-            echo "$REMOVED"
-            LABELS='${{ toJson(github.event.pull_request.labels.*.name) }}'
-            if echo "$LABELS" | grep -q 'breaking-change'; then
-              echo "breaking-change label present; allowing removal."
-            else
-              echo "::error::Public API functions were removed. Add the 'breaking-change' label if intentional."
-              exit 1
-            fi
-          else
-            echo "No public functions removed."
-          fi
+          bash scripts/check-api-surface.sh --base-ref "$BASE_REF" --labels "$PR_LABELS"
 
   test-count-guard:
     name: Non-Zero Test Count Guard
@@ -444,3 +407,50 @@ jobs:
 
       - name: Every contract crate must bump its instance TTL
         run: bash scripts/check-instance-ttl.sh
+
+  persistent-ttl-check:
+    name: Persistent TTL Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Trust-anchor crates must extend persistent TTLs
+        run: |
+          set -euo pipefail
+          CRATES=(
+            healthcare-credentialing
+            upgrade-governance
+            insurer-registry
+            zk-eligibility
+            hospital-registry
+            provider-registry
+            doctor-registry
+            nft-badges
+            zk-eligibility-verifier
+          )
+          FAIL=0
+          for crate in "${CRATES[@]}"; do
+            dir="contracts/$crate/src"
+            if [ ! -d "$dir" ]; then
+              echo "::error::expected crate directory $dir not found"
+              FAIL=1
+              continue
+            fi
+            # Count persistent storage writes outside test code.
+            writes=$(grep -rnE '\.persistent\(\)' "$dir" --include='*.rs' \
+              | grep -vE 'test' \
+              | grep -E '\.(set|remove|extend_ttl)\(' \
+              | wc -l | tr -d ' ')
+            # Count persistent TTL extensions outside test code.
+            extends=$(grep -rnE 'extend_critical_ttl|extend_ttl' "$dir" --include='*.rs' \
+              | grep -vE 'test' \
+              | grep -E 'persistent\(\)|extend_critical_ttl' \
+              | wc -l | tr -d ' ')
+            echo "$crate: persistent writes=$writes, persistent TTL extensions=$extends"
+            if [ "$writes" -gt 0 ] && [ "$extends" -eq 0 ]; then
+              echo "::error::$crate has persistent storage writes but no persistent TTL extensions outside tests."
+              FAIL=1
+            fi
+          done
+          exit $FAIL

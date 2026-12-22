@@ -125,26 +125,44 @@ pub fn extend_critical_ttl<K: soroban_sdk::IntoVal<soroban_sdk::Env, soroban_sdk
     env.storage().persistent().extend_ttl(key, threshold, extend_to);
 }
 
-/// Helper function to extend TTL for a key using operational retention class
+/// Returns `(threshold, extend_to)` for a non-critical retention class, capped
+/// at the network maximum entry TTL. The extension is skipped while the
+/// remaining TTL is within [`MAX_TTL_REBUMP_MARGIN`] of the target, so repeated
+/// calls do not pay for redundant extensions.
+#[inline]
+fn class_ttl_params(env: &Env, min_ttl: u32) -> (u32, u32) {
+    let max = max_entry_ttl(env);
+    let extend_to = if min_ttl > max { max } else { min_ttl };
+    let threshold = extend_to.saturating_sub(MAX_TTL_REBUMP_MARGIN);
+    (threshold, extend_to)
+}
+
+/// Helper function to extend TTL for a key using operational retention class.
+///
+/// Extends the persistent entry to the operational minimum (~7 days), capped at
+/// the network maximum entry TTL. Skipped while the remaining TTL is within
+/// [`MAX_TTL_REBUMP_MARGIN`] of the target.
 #[inline]
 pub fn extend_operational_ttl<K: soroban_sdk::IntoVal<soroban_sdk::Env, soroban_sdk::Val>>(
     env: &Env,
     key: &K,
 ) {
-    env.storage()
-        .persistent()
-        .extend_ttl(key, operational::LEDGER_THRESHOLD, operational::LEDGER_BUMP_AMOUNT);
+    let (threshold, extend_to) = class_ttl_params(env, operational::LEDGER_BUMP_AMOUNT);
+    env.storage().persistent().extend_ttl(key, threshold, extend_to);
 }
 
-/// Helper function to extend TTL for a key using ephemeral retention class
+/// Helper function to extend TTL for a key using ephemeral retention class.
+///
+/// Extends the persistent entry to the ephemeral minimum (~1 day), capped at
+/// the network maximum entry TTL. Skipped while the remaining TTL is within
+/// [`MAX_TTL_REBUMP_MARGIN`] of the target.
 #[inline]
 pub fn extend_ephemeral_ttl<K: soroban_sdk::IntoVal<soroban_sdk::Env, soroban_sdk::Val>>(
     env: &Env,
     key: &K,
 ) {
-    env.storage()
-        .persistent()
-        .extend_ttl(key, ephemeral::LEDGER_THRESHOLD, ephemeral::LEDGER_BUMP_AMOUNT);
+    let (threshold, extend_to) = class_ttl_params(env, ephemeral::LEDGER_BUMP_AMOUNT);
+    env.storage().persistent().extend_ttl(key, threshold, extend_to);
 }
 
 /// Helper function to conditionally extend TTL if key exists
@@ -439,6 +457,40 @@ mod tests {
                 assert!(env.storage().persistent().has(&key));
             });
         }
+    }
+
+    #[test]
+    fn test_helpers_skip_redundant_extension_near_max() {
+        let env = Env::default();
+        let cid = env.register(TtlTestContract, ());
+        let key = make_key(&env, 13);
+        env.as_contract(&cid, || {
+            env.storage().persistent().set(&key, &13u32);
+            extend_critical_ttl(&env, &key);
+            let ttl_after_first = env.storage().persistent().get_ttl(&key);
+            // A second call within MAX_TTL_REBUMP_MARGIN of the maximum is a no-op.
+            extend_critical_ttl(&env, &key);
+            assert_eq!(env.storage().persistent().get_ttl(&key), ttl_after_first);
+        });
+    }
+
+    #[test]
+    fn test_operational_and_ephemeral_ttl_capped_at_network_max() {
+        let env = Env::default();
+        let cid = env.register(TtlTestContract, ());
+        let max = max_entry_ttl(&env);
+        let op_key = make_key(&env, 14);
+        let eph_key = make_key(&env, 15);
+        env.as_contract(&cid, || {
+            env.storage().persistent().set(&op_key, &14u32);
+            env.storage().persistent().set(&eph_key, &15u32);
+            extend_operational_ttl(&env, &op_key);
+            extend_ephemeral_ttl(&env, &eph_key);
+            assert!(env.storage().persistent().get_ttl(&op_key) <= max);
+            assert!(env.storage().persistent().get_ttl(&eph_key) <= max);
+            assert!(env.storage().persistent().get_ttl(&op_key) >= operational::MIN_TTL_LEDGERS.min(max));
+            assert!(env.storage().persistent().get_ttl(&eph_key) >= ephemeral::MIN_TTL_LEDGERS.min(max));
+        });
     }
 
     #[test]

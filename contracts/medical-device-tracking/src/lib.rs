@@ -97,9 +97,9 @@ impl MedicalDeviceRegistry {
         if regulator != stored_regulator {
             return Err(Error::NotAuthorized);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::ManufacturerAllowlist(manufacturer), &true);
+        let allowlist_key = DataKey::ManufacturerAllowlist(manufacturer);
+        env.storage().persistent().set(&allowlist_key, &true);
+        ttl_config::extend_critical_ttl(&env, &allowlist_key);
         Ok(())
     }
 
@@ -127,31 +127,41 @@ impl MedicalDeviceRegistry {
 
     /// Check if a manufacturer address is allowlisted by the regulator.
     pub fn is_manufacturer_allowlisted(env: Env, manufacturer: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ManufacturerAllowlist(manufacturer))
-            .unwrap_or(false)
+        let key = DataKey::ManufacturerAllowlist(manufacturer);
+        let allowed = env.storage().persistent().get(&key).unwrap_or(false);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        allowed
     }
 
     /// Retrieve a device record by its Unique Device Identifier (UDI).
     pub fn get_device_by_udi(env: Env, device_udi: String) -> Result<DeviceRecord, Error> {
+        let udi_key = DataKey::DeviceByUdi(device_udi);
         let device_id: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceByUdi(device_udi))
+            .get(&udi_key)
             .ok_or(Error::RecordNotFound)?;
-        env.storage()
+        ttl_config::extend_critical_ttl_if_exists(&env, &udi_key);
+        let record_key = DataKey::DeviceRecord(device_id);
+        let record = env
+            .storage()
             .persistent()
-            .get(&DataKey::DeviceRecord(device_id))
-            .ok_or(Error::RecordNotFound)
+            .get(&record_key)
+            .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
+        Ok(record)
     }
 
     /// Retrieve a device record by its device ID.
     pub fn get_device_record(env: Env, device_id: u64) -> Result<DeviceRecord, Error> {
-        env.storage()
+        let key = DataKey::DeviceRecord(device_id);
+        let record = env
+            .storage()
             .persistent()
-            .get(&DataKey::DeviceRecord(device_id))
-            .ok_or(Error::RecordNotFound)
+            .get(&key)
+            .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(record)
     }
 
     /// Retrieve the total number of registered devices.
@@ -227,12 +237,11 @@ impl MedicalDeviceRegistry {
             next_scheduled_maintenance,
             maintenance_interval_days: extras.maintenance_interval_days,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::DeviceRecord(new_id), &device);
-        env.storage()
-            .persistent()
-            .set(&udi_key, &new_id);
+        let record_key = DataKey::DeviceRecord(new_id);
+        env.storage().persistent().set(&record_key, &device);
+        ttl_config::extend_critical_ttl(&env, &record_key);
+        env.storage().persistent().set(&udi_key, &new_id);
+        ttl_config::extend_critical_ttl(&env, &udi_key);
 
         env.events().publish(
             (Symbol::new(&env, "device_registered"),),
@@ -255,31 +264,37 @@ impl MedicalDeviceRegistry {
         Self::require_active_provider(&env, &provider_id)?;
         patient_id.require_auth();
 
+        let udi_key = DataKey::DeviceByUdi(device_udi);
         let device_id: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceByUdi(device_udi))
+            .get(&udi_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &udi_key);
 
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::DeviceRecord(device_id))
-        {
+        let device_key = DataKey::DeviceRecord(device_id);
+        if !env.storage().persistent().has(&device_key) {
             return Err(Error::RecordNotFound);
         }
+        ttl_config::extend_critical_ttl_if_exists(&env, &device_key);
 
         let storage = env.storage().persistent();
-        if storage.get::<_, Vec<u64>>(&DataKey::DeviceRecalls(device_id))
+        let recalls_key = DataKey::DeviceRecalls(device_id);
+        if storage.get::<_, Vec<u64>>(&recalls_key)
             .is_some_and(|recalls| !recalls.is_empty())
         {
             return Err(Error::DeviceRecalled);
         }
-        let mut device_implants: Vec<u64> = storage.get(&DataKey::DeviceImplants(device_id))
+        ttl_config::extend_critical_ttl_if_exists(&env, &recalls_key);
+        let implants_key = DataKey::DeviceImplants(device_id);
+        let mut device_implants: Vec<u64> = storage.get(&implants_key)
             .unwrap_or_else(|| Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &implants_key);
         for id in device_implants.iter() {
-            let implant: ImplantRecord = storage.get(&DataKey::ImplantRecord(id))
+            let implant_key = DataKey::ImplantRecord(id);
+            let implant: ImplantRecord = storage.get(&implant_key)
                 .ok_or(Error::RecordNotFound)?;
+            ttl_config::extend_critical_ttl_if_exists(&env, &implant_key);
             if implant.is_active {
                 return Err(Error::DeviceAlreadyImplanted);
             }
@@ -309,24 +324,29 @@ impl MedicalDeviceRegistry {
             explant_analysis_hash: None,
             maintenance_history: Vec::new(&env),
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::ImplantRecord(new_id), &record);
+        let implant_key = DataKey::ImplantRecord(new_id);
+        env.storage().persistent().set(&implant_key, &record);
+        ttl_config::extend_critical_ttl(&env, &implant_key);
 
+        let patient_implants_key = DataKey::PatientImplants(patient_id.clone());
         let mut patient_implants: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientImplants(patient_id.clone()))
+            .get(&patient_implants_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &patient_implants_key);
         patient_implants.push_back(new_id);
         env.storage()
             .persistent()
-            .set(&DataKey::PatientImplants(patient_id.clone()), &patient_implants);
+            .set(&patient_implants_key, &patient_implants);
+        ttl_config::extend_critical_ttl(&env, &patient_implants_key);
 
         device_implants.push_back(new_id);
+        let device_implants_key = DataKey::DeviceImplants(device_id);
         env.storage()
             .persistent()
-            .set(&DataKey::DeviceImplants(device_id), &device_implants);
+            .set(&device_implants_key, &device_implants);
+        ttl_config::extend_critical_ttl(&env, &device_implants_key);
 
         env.events().publish(
             (Symbol::new(&env, "implant_recorded"),),
@@ -368,9 +388,9 @@ impl MedicalDeviceRegistry {
             duration_days,
             instructions_hash,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::DmeRecord(new_id), &prescription);
+        let dme_key = DataKey::DmeRecord(new_id);
+        env.storage().persistent().set(&dme_key, &prescription);
+        ttl_config::extend_critical_ttl(&env, &dme_key);
 
         Ok(new_id)
     }
@@ -387,11 +407,13 @@ impl MedicalDeviceRegistry {
         ttl_config::extend_instance_ttl(&env);
         performed_by.require_auth();
 
+        let implant_key = DataKey::ImplantRecord(implant_record_id);
         let mut record: ImplantRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::ImplantRecord(implant_record_id))
+            .get(&implant_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &implant_key);
 
         let m_count: u64 = env
             .storage()
@@ -411,14 +433,15 @@ impl MedicalDeviceRegistry {
             performed_by,
             notes_hash,
         };
+        let maintenance_key = DataKey::MaintenanceRecord(new_m_id);
         env.storage()
             .persistent()
-            .set(&DataKey::MaintenanceRecord(new_m_id), &maintenance);
+            .set(&maintenance_key, &maintenance);
+        ttl_config::extend_operational_ttl(&env, &maintenance_key);
 
         record.maintenance_history.push_back(new_m_id);
-        env.storage()
-            .persistent()
-            .set(&DataKey::ImplantRecord(implant_record_id), &record);
+        env.storage().persistent().set(&implant_key, &record);
+        ttl_config::extend_critical_ttl(&env, &implant_key);
 
         env.events().publish(
             (Symbol::new(&env, "maintenance_recorded"),),
@@ -468,20 +491,23 @@ impl MedicalDeviceRegistry {
             resolution_deadline: None,
             emergency_scope: None,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::RecallInfo(new_id), &recall);
+        let recall_key = DataKey::RecallInfo(new_id);
+        env.storage().persistent().set(&recall_key, &recall);
+        ttl_config::extend_critical_ttl(&env, &recall_key);
 
         for device_id in device_ids.iter() {
+            let recalls_key = DataKey::DeviceRecalls(device_id);
             let mut device_recalls: Vec<u64> = env
                 .storage()
                 .persistent()
-                .get(&DataKey::DeviceRecalls(device_id))
+                .get(&recalls_key)
                 .unwrap_or(Vec::new(&env));
+            ttl_config::extend_critical_ttl_if_exists(&env, &recalls_key);
             device_recalls.push_back(new_id);
             env.storage()
                 .persistent()
-                .set(&DataKey::DeviceRecalls(device_id), &device_recalls);
+                .set(&recalls_key, &device_recalls);
+            ttl_config::extend_critical_ttl(&env, &recalls_key);
         }
 
         env.events().publish(
@@ -520,13 +546,11 @@ impl MedicalDeviceRegistry {
         }
 
         for device_id in device_ids.iter() {
-            if !env
-                .storage()
-                .persistent()
-                .has(&DataKey::DeviceRecord(device_id))
-            {
+            let device_key = DataKey::DeviceRecord(device_id);
+            if !env.storage().persistent().has(&device_key) {
                 return Err(Error::RecordNotFound);
             }
+            ttl_config::extend_critical_ttl_if_exists(&env, &device_key);
         }
 
         let count: u64 = env
@@ -549,20 +573,23 @@ impl MedicalDeviceRegistry {
             resolution_deadline: None,
             emergency_scope: Some(emergency_scope),
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::RecallInfo(new_id), &recall);
+        let recall_key = DataKey::RecallInfo(new_id);
+        env.storage().persistent().set(&recall_key, &recall);
+        ttl_config::extend_critical_ttl(&env, &recall_key);
 
         for device_id in device_ids.iter() {
+            let recalls_key = DataKey::DeviceRecalls(device_id);
             let mut device_recalls: Vec<u64> = env
                 .storage()
                 .persistent()
-                .get(&DataKey::DeviceRecalls(device_id))
+                .get(&recalls_key)
                 .unwrap_or(Vec::new(&env));
+            ttl_config::extend_critical_ttl_if_exists(&env, &recalls_key);
             device_recalls.push_back(new_id);
             env.storage()
                 .persistent()
-                .set(&DataKey::DeviceRecalls(device_id), &device_recalls);
+                .set(&recalls_key, &device_recalls);
+            ttl_config::extend_critical_ttl(&env, &recalls_key);
         }
 
         env.events().publish(
@@ -588,11 +615,13 @@ impl MedicalDeviceRegistry {
         ttl_config::extend_instance_ttl(&env);
         caller.require_auth();
 
+        let recall_key = DataKey::RecallInfo(recall_id);
         let recall: RecallInfo = env
             .storage()
             .persistent()
-            .get(&DataKey::RecallInfo(recall_id))
+            .get(&recall_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &recall_key);
 
         let configured_regulator: Option<Address> =
             env.storage().instance().get(&DataKey::Regulator);
@@ -606,18 +635,22 @@ impl MedicalDeviceRegistry {
         let mut affected_patients: Vec<Address> = Vec::new(&env);
 
         for device_id in recall.device_ids {
+            let implants_key = DataKey::DeviceImplants(device_id);
             let implant_ids: Vec<u64> = env
                 .storage()
                 .persistent()
-                .get(&DataKey::DeviceImplants(device_id))
+                .get(&implants_key)
                 .unwrap_or(Vec::new(&env));
+            ttl_config::extend_critical_ttl_if_exists(&env, &implants_key);
 
             for implant_id in implant_ids {
+                let implant_key = DataKey::ImplantRecord(implant_id);
                 if let Some(implant) = env
                     .storage()
                     .persistent()
-                    .get::<DataKey, ImplantRecord>(&DataKey::ImplantRecord(implant_id))
+                    .get::<DataKey, ImplantRecord>(&implant_key)
                 {
+                    ttl_config::extend_critical_ttl_if_exists(&env, &implant_key);
                     if implant.is_active {
                         affected_patients.push_back(implant.patient_id);
                     }
@@ -644,11 +677,13 @@ impl MedicalDeviceRegistry {
         Self::registry_check(&env, DataKey::ProviderRegistry, "is_provider_affiliated",
             soroban_sdk::vec![&env, provider_id.clone().into_val(&env), facility.into_val(&env)])?;
 
+        let implant_key = DataKey::ImplantRecord(implant_record_id);
         let mut record: ImplantRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::ImplantRecord(implant_record_id))
+            .get(&implant_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &implant_key);
 
         if !record.is_active {
             return Err(Error::DeviceNotActive);
@@ -658,11 +693,12 @@ impl MedicalDeviceRegistry {
         record.removal_date = Some(removal_date);
         record.removal_reason = Some(removal_reason);
         record.explant_analysis_hash = explant_analysis_hash;
-        env.storage()
-            .persistent()
-            .set(&DataKey::ImplantRecord(implant_record_id), &record);
+        env.storage().persistent().set(&implant_key, &record);
+        ttl_config::extend_critical_ttl(&env, &implant_key);
 
-        env.storage().persistent().set(&DataKey::RemovingProvider(implant_record_id), &provider_id);
+        let removing_key = DataKey::RemovingProvider(implant_record_id);
+        env.storage().persistent().set(&removing_key, &provider_id);
+        ttl_config::extend_operational_ttl(&env, &removing_key);
 
         env.events().publish(
             (Symbol::new(&env, "implant_removed"),),
@@ -684,11 +720,13 @@ impl MedicalDeviceRegistry {
         ttl_config::extend_instance_ttl(&env);
         patient_id.require_auth();
 
+        let implant_key = DataKey::ImplantRecord(implant_record_id);
         let implant_record: ImplantRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::ImplantRecord(implant_record_id))
+            .get(&implant_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &implant_key);
 
         // Verify patient owns this implant record
         if implant_record.patient_id != patient_id {
@@ -703,15 +741,18 @@ impl MedicalDeviceRegistry {
             complications,
         };
 
+        let reports_key = DataKey::PerformanceReports(implant_record_id);
         let mut reports: Vec<PerformanceReport> = env
             .storage()
             .persistent()
-            .get(&DataKey::PerformanceReports(implant_record_id))
+            .get(&reports_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &reports_key);
         reports.push_back(report);
         env.storage()
             .persistent()
-            .set(&DataKey::PerformanceReports(implant_record_id), &reports);
+            .set(&reports_key, &reports);
+        ttl_config::extend_critical_ttl(&env, &reports_key);
 
         Ok(())
     }
@@ -729,19 +770,23 @@ impl MedicalDeviceRegistry {
     ) -> Result<Vec<ImplantRecord>, Error> {
         requester.require_auth();
 
+        let patient_implants_key = DataKey::PatientImplants(patient_id.clone());
         let implant_ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::PatientImplants(patient_id.clone()))
+            .get(&patient_implants_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &patient_implants_key);
 
         let mut implants: Vec<ImplantRecord> = Vec::new(&env);
         for id in implant_ids {
+            let implant_key = DataKey::ImplantRecord(id);
             if let Some(record) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, ImplantRecord>(&DataKey::ImplantRecord(id))
+                .get::<DataKey, ImplantRecord>(&implant_key)
             {
+                ttl_config::extend_critical_ttl_if_exists(&env, &implant_key);
                 if !active_only || record.is_active {
                     implants.push_back(record);
                 }
@@ -843,19 +888,23 @@ impl MedicalDeviceRegistry {
     /// Retrieve all recalls associated with a specific device ID.
     pub fn check_device_recalls(env: Env, device_id: u64) -> Result<Vec<RecallInfo>, Error> {
         ttl_config::extend_instance_ttl(&env);
+        let recalls_key = DataKey::DeviceRecalls(device_id);
         let recall_ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceRecalls(device_id))
+            .get(&recalls_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &recalls_key);
 
         let mut recalls: Vec<RecallInfo> = Vec::new(&env);
         for id in recall_ids {
+            let recall_key = DataKey::RecallInfo(id);
             if let Some(recall) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, RecallInfo>(&DataKey::RecallInfo(id))
+                .get::<DataKey, RecallInfo>(&recall_key)
             {
+                ttl_config::extend_critical_ttl_if_exists(&env, &recall_key);
                 recalls.push_back(recall);
             }
         }
@@ -869,11 +918,13 @@ impl MedicalDeviceRegistry {
         device_ids: &Vec<u64>,
     ) -> Result<(), Error> {
         for device_id in device_ids.iter() {
+            let device_key = DataKey::DeviceRecord(device_id);
             let device: DeviceRecord = env
                 .storage()
                 .persistent()
-                .get(&DataKey::DeviceRecord(device_id))
+                .get(&device_key)
                 .ok_or(Error::RecordNotFound)?;
+            ttl_config::extend_critical_ttl_if_exists(env, &device_key);
             if device.manufacturer_id != *manufacturer {
                 return Err(Error::NotAuthorized);
             }
@@ -895,13 +946,11 @@ impl MedicalDeviceRegistry {
         warranty_provider.require_auth();
 
         // Verify device exists
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::DeviceRecord(device_id))
-        {
+        let device_key = DataKey::DeviceRecord(device_id);
+        if !env.storage().persistent().has(&device_key) {
             return Err(Error::RecordNotFound);
         }
+        ttl_config::extend_critical_ttl_if_exists(&env, &device_key);
 
         let count: u64 = env
             .storage()
@@ -923,19 +972,24 @@ impl MedicalDeviceRegistry {
             is_active: true,
         };
 
+        let warranty_key = DataKey::WarrantyRecord(warranty_id);
         env.storage()
             .persistent()
-            .set(&DataKey::WarrantyRecord(warranty_id), &warranty);
+            .set(&warranty_key, &warranty);
+        ttl_config::extend_critical_ttl(&env, &warranty_key);
 
+        let warranties_key = DataKey::DeviceWarranties(device_id);
         let mut warranties: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceWarranties(device_id))
+            .get(&warranties_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &warranties_key);
         warranties.push_back(warranty_id);
         env.storage()
             .persistent()
-            .set(&DataKey::DeviceWarranties(device_id), &warranties);
+            .set(&warranties_key, &warranties);
+        ttl_config::extend_critical_ttl(&env, &warranties_key);
 
         env.events().publish(
             (Symbol::new(&env, "warranty_registered"),),
@@ -952,11 +1006,13 @@ impl MedicalDeviceRegistry {
         current_time: u64,
     ) -> Result<bool, Error> {
         ttl_config::extend_instance_ttl(&env);
+        let warranties_key = DataKey::DeviceWarranties(device_id);
         let warranties: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceWarranties(device_id))
+            .get(&warranties_key)
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &warranties_key);
 
         if warranties.is_empty() {
             return Ok(false);
@@ -964,11 +1020,13 @@ impl MedicalDeviceRegistry {
 
         // Check if any active warranty covers the current time
         for warranty_id in warranties {
+            let warranty_key = DataKey::WarrantyRecord(warranty_id);
             if let Some(warranty) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, WarrantyRecord>(&DataKey::WarrantyRecord(warranty_id))
+                .get::<DataKey, WarrantyRecord>(&warranty_key)
             {
+                ttl_config::extend_critical_ttl_if_exists(&env, &warranty_key);
                 if warranty.is_active
                     && warranty.warranty_start_date <= current_time
                     && current_time < warranty.warranty_expiration_date
@@ -988,11 +1046,13 @@ impl MedicalDeviceRegistry {
         current_time: u64,
     ) -> Result<bool, Error> {
         ttl_config::extend_instance_ttl(&env);
+        let device_key = DataKey::DeviceRecord(device_id);
         let device: DeviceRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceRecord(device_id))
+            .get(&device_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &device_key);
 
         if let Some(next_maintenance) = device.next_scheduled_maintenance {
             return Ok(current_time >= next_maintenance);
@@ -1018,11 +1078,13 @@ impl MedicalDeviceRegistry {
         ttl_config::extend_instance_ttl(&env);
         performed_by.require_auth();
 
+        let device_key = DataKey::DeviceRecord(device_id);
         let mut device: DeviceRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceRecord(device_id))
+            .get(&device_key)
             .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &device_key);
 
         Self::assert_authorized_for_device_maintenance(&env, &performed_by, &device)?;
 
@@ -1034,9 +1096,8 @@ impl MedicalDeviceRegistry {
                 .checked_add(interval_secs)
                 .ok_or(Error::ArithmeticOverflow)?;
             device.next_scheduled_maintenance = Some(next_m);
-            env.storage()
-                .persistent()
-                .set(&DataKey::DeviceRecord(device_id), &device);
+            env.storage().persistent().set(&device_key, &device);
+            ttl_config::extend_critical_ttl(&env, &device_key);
             Ok(())
         } else {
             Err(Error::InvalidInput)
@@ -1056,26 +1117,30 @@ impl MedicalDeviceRegistry {
             return Ok(());
         }
 
+        let implants_key = DataKey::DeviceImplants(device.device_id);
         let implant_ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::DeviceImplants(device.device_id))
+            .get(&implants_key)
             .unwrap_or(Vec::new(env));
+        ttl_config::extend_critical_ttl_if_exists(env, &implants_key);
 
         for implant_id in implant_ids.iter() {
+            let implant_key = DataKey::ImplantRecord(implant_id);
             if let Some(implant) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, ImplantRecord>(&DataKey::ImplantRecord(implant_id))
+                .get::<DataKey, ImplantRecord>(&implant_key)
             {
+                ttl_config::extend_critical_ttl_if_exists(env, &implant_key);
                 for maintenance_id in implant.maintenance_history.iter() {
+                    let maintenance_key = DataKey::MaintenanceRecord(maintenance_id);
                     if let Some(maintenance) = env
                         .storage()
                         .persistent()
-                        .get::<DataKey, MaintenanceRecord>(&DataKey::MaintenanceRecord(
-                            maintenance_id,
-                        ))
+                        .get::<DataKey, MaintenanceRecord>(&maintenance_key)
                     {
+                        ttl_config::extend_operational_ttl_if_exists(env, &maintenance_key);
                         if maintenance.performed_by == *performed_by {
                             return Ok(());
                         }
@@ -1096,11 +1161,13 @@ impl MedicalDeviceRegistry {
         let mut out_of_warranty = Vec::new(&env);
 
         for device_id in device_ids {
+            let device_key = DataKey::DeviceRecord(device_id);
             let device: DeviceRecord = env
                 .storage()
                 .persistent()
-                .get(&DataKey::DeviceRecord(device_id))
+                .get(&device_key)
                 .ok_or(Error::RecordNotFound)?;
+            ttl_config::extend_critical_ttl_if_exists(&env, &device_key);
 
             // Check if warranty has expired
             let warranty_valid = if let Some(warranty_exp) = device.warranty_expiration_date {

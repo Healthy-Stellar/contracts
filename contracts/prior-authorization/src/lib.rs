@@ -236,6 +236,7 @@ impl PriorAuthorizationContract {
             expedited_deadline_hours: 24, // 1 day default
             auto_approval_threshold: 30,  // 30 days default
             requires_medical_director: false,
+            deemed_approved_on_breach: false,
         });
 
         let is_expedited =
@@ -285,6 +286,7 @@ impl PriorAuthorizationContract {
         };
 
         save_auth_request(&env, &req);
+        ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
         add_provider_auth(&env, &provider_id, auth_request_id);
         add_patient_auth(&env, &patient_id, auth_request_id);
 
@@ -308,6 +310,7 @@ impl PriorAuthorizationContract {
         provider_id.require_auth();
 
         let req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         if req.provider_id != provider_id {
             return Err(Error::Unauthorized);
@@ -322,6 +325,7 @@ impl PriorAuthorizationContract {
         };
 
         save_document(&env, auth_request_id, &doc);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Document(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "document_attached"),),
@@ -348,6 +352,7 @@ impl PriorAuthorizationContract {
         reviewer_id.require_auth();
 
         let mut req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         // Validate reviewer authorization
         let reviewer = load_reviewer(&env, &reviewer_id).ok_or(Error::ReviewerNotFound)?;
@@ -373,17 +378,33 @@ impl PriorAuthorizationContract {
             return Err(Error::SLAViolation);
         }
 
-        // Check SLA deadline compliance
-        if env.ledger().timestamp() > req.sla_deadline {
-            return Err(Error::DeadlineExceeded);
+        // A missed SLA deadline must never block a decision (#1101): the
+        // breach is the insurer's fault, not the patient's. Record it and
+        // continue so the request can still be approved or denied.
+        let now = env.ledger().timestamp();
+        if now > req.sla_deadline {
+            let breach_duration = now.saturating_sub(req.sla_deadline);
+            add_overdue_auth(&env, auth_request_id);
+            env.events().publish(
+                (Symbol::new(&env, "SLABreached"),),
+                (auth_request_id, req.sla_deadline, now, breach_duration),
+            );
         }
 
-        // Only Submitted, UnderReview, or MoreInfoNeeded can be reviewed
+        // Only Submitted, UnderReview, MoreInfoNeeded, PeerToPeerScheduled, or
+        // Escalated can be reviewed. An escalated request may only be decided
+        // by the reviewer it was assigned to during escalation (#1101).
         match req.status {
             AuthStatus::Submitted
             | AuthStatus::UnderReview
             | AuthStatus::MoreInfoNeeded
             | AuthStatus::PeerToPeerScheduled => {}
+            AuthStatus::Escalated => {
+                match &req.reviewer_id {
+                    Some(assigned) if *assigned == reviewer_id => {}
+                    _ => return Err(Error::ReviewerNotAuthorized),
+                }
+            }
             _ => return Err(Error::InvalidStatusTransition),
         }
 
@@ -476,8 +497,10 @@ impl PriorAuthorizationContract {
         };
         review_record.review_entry_hash = compute_review_entry_hash(&env, &review_record);
         save_review_record(&env, &review_record);
+        ttl_config::extend_operational_ttl(&env, &DataKey::ReviewRecord(review_id));
 
         save_auth_request(&env, &req);
+        ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "auth_reviewed"),),
@@ -504,6 +527,7 @@ impl PriorAuthorizationContract {
         provider_id.require_auth();
 
         let mut req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         if req.provider_id != provider_id {
             return Err(Error::Unauthorized);
@@ -523,6 +547,7 @@ impl PriorAuthorizationContract {
         };
 
         save_peer_to_peer(&env, &p2p);
+        ttl_config::extend_operational_ttl(&env, &DataKey::PeerToPeer(auth_request_id));
 
         // Transition to UnderReview if still in Submitted state
         if matches!(
@@ -531,6 +556,7 @@ impl PriorAuthorizationContract {
         ) {
             req.status = AuthStatus::UnderReview;
             save_auth_request(&env, &req);
+            ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
         }
 
         env.events().publish(
@@ -553,18 +579,22 @@ impl PriorAuthorizationContract {
         insurance_admin.require_auth();
 
         load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         let mut p2p = load_peer_to_peer(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::PeerToPeer(auth_request_id));
 
         p2p.scheduled_time = Some(scheduled_time);
         p2p.medical_director = Some(medical_director.clone());
 
         save_peer_to_peer(&env, &p2p);
+        ttl_config::extend_operational_ttl(&env, &DataKey::PeerToPeer(auth_request_id));
 
         // Update auth status
         let mut req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
         req.status = AuthStatus::PeerToPeerScheduled;
         save_auth_request(&env, &req);
+        ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "p2p_scheduled"),),
@@ -587,6 +617,7 @@ impl PriorAuthorizationContract {
         provider_id.require_auth();
 
         let mut req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         if req.provider_id != provider_id {
             return Err(Error::Unauthorized);
@@ -674,9 +705,11 @@ impl PriorAuthorizationContract {
         };
 
         save_appeal(&env, &appeal);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Appeal(appeal_id));
 
         req.status = AuthStatus::Appealed;
         save_auth_request(&env, &req);
+        ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "denial_appealed"),),
@@ -698,6 +731,7 @@ impl PriorAuthorizationContract {
         provider_id.require_auth();
 
         let mut req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         if req.provider_id != provider_id {
             return Err(Error::Unauthorized);
@@ -711,6 +745,7 @@ impl PriorAuthorizationContract {
 
         req.expedited = true;
         save_auth_request(&env, &req);
+        ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "auth_expedited"),),
@@ -736,6 +771,7 @@ impl PriorAuthorizationContract {
         provider_id.require_auth();
 
         let req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         if req.provider_id != provider_id {
             return Err(Error::Unauthorized);
@@ -754,6 +790,7 @@ impl PriorAuthorizationContract {
         };
 
         save_extension(&env, &ext);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Extension(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "extension_requested"),),
@@ -775,6 +812,7 @@ impl PriorAuthorizationContract {
         provider_id.require_auth();
 
         let mut req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::AuthRequest(auth_request_id));
 
         if req.provider_id != provider_id {
             return Err(Error::Unauthorized);
@@ -789,6 +827,7 @@ impl PriorAuthorizationContract {
             if env.ledger().timestamp() > valid_until {
                 req.status = AuthStatus::Expired;
                 save_auth_request(&env, &req);
+                ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
                 return Err(Error::AuthorizationExpired);
             }
         }
@@ -802,6 +841,7 @@ impl PriorAuthorizationContract {
 
         req.units_used += units_used;
         save_auth_request(&env, &req);
+        ttl_config::extend_operational_ttl(&env, &DataKey::AuthRequest(auth_request_id));
 
         let record = UsageRecord {
             auth_request_id,
@@ -812,6 +852,7 @@ impl PriorAuthorizationContract {
         };
 
         save_usage_record(&env, &record);
+        ttl_config::extend_operational_ttl(&env, &DataKey::UsageRecord(auth_request_id));
 
         env.events().publish(
             (Symbol::new(&env, "usage_tracked"),),
@@ -859,6 +900,7 @@ impl PriorAuthorizationContract {
         };
 
         save_reviewer(&env, &reviewer);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Reviewer(reviewer_id.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "reviewer_registered"),),
@@ -900,10 +942,12 @@ impl PriorAuthorizationContract {
             expedited_deadline_hours,
             auto_approval_threshold,
             requires_medical_director,
+            deemed_approved_on_breach: false,
         };
         // Keyed by (insurer_id, urgency) so one insurer's SLA policy cannot
         // overwrite another insurer's requests at the same urgency (#723).
         save_sla_config(&env, &insurer_id, &config);
+        ttl_config::extend_operational_ttl(&env, &DataKey::SLAConfig(insurer_id.clone(), urgency.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "sla_configured"),),
@@ -925,167 +969,4 @@ impl PriorAuthorizationContract {
     ) -> Result<AuthorizationInfo, Error> {
         requester.require_auth();
 
-        let req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
-        require_request_reader(&env, &req, &requester)?;
-
-        // Detect SLA breach for unresolved requests.
-        let unresolved = matches!(
-            req.status,
-            AuthStatus::Submitted
-                | AuthStatus::UnderReview
-                | AuthStatus::MoreInfoNeeded
-                | AuthStatus::PeerToPeerScheduled
-        );
-        if unresolved && env.ledger().timestamp() > req.sla_deadline {
-            let breach_duration = env.ledger().timestamp().saturating_sub(req.sla_deadline);
-            add_overdue_auth(&env, auth_request_id);
-            env.events().publish(
-                (Symbol::new(&env, "SLABreached"),),
-                (auth_request_id, req.sla_deadline, env.ledger().timestamp(), breach_duration),
-            );
-        }
-
-        Ok(AuthorizationInfo {
-            auth_request_id: req.auth_request_id,
-            provider_id: req.provider_id,
-            patient_id: req.patient_id,
-            requested_service: req.requested_service,
-            status: req.status,
-            decision: req.decision,
-            approved_units: req.approved_units,
-            units_used: req.units_used,
-            valid_from: req.valid_from,
-            valid_until: req.valid_until,
-            submitted_at: req.submitted_at,
-            decision_date: req.decision_date,
-        })
-    }
-
-    /// Scan overdue authorization requests for an insurer and escalate them to
-    /// secondary reviewers.
-    ///
-    /// Each escalated request is assigned to an available reviewer from the
-    /// insurer's pool and given a new `ESCALATION_DEADLINE_HOURS`-hour deadline.
-    /// Emits `Escalated` events with the original deadline, actual elapsed time,
-    /// and breach duration.
-    pub fn escalate_expired_authorizations(
-        env: Env,
-        insurer_id: Address,
-    ) -> Result<u32, Error> {
-        ttl_config::extend_instance_ttl(&env);
-        insurer_id.require_auth();
-
-        // Cross-check that the insurer is actually registered in the insurer-registry (#734)
-        let insurer_registry_id: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::InsurerRegistryId)
-            .ok_or(Error::NotInitialized)?;
-        let registry = InsurerRegistryClient::new(&env, &insurer_registry_id);
-        if !registry.is_insurer_active(&insurer_id) {
-            return Err(Error::Unauthorized);
-        }
-
-        let overdue_ids = get_overdue_auths(&env);
-        let reviewer_ids = load_insurer_reviewers(&env, &insurer_id);
-
-        if reviewer_ids.is_empty() {
-            return Ok(0);
-        }
-
-        let now = env.ledger().timestamp();
-        let mut escalated_count: u32 = 0;
-        let mut reviewer_idx: u32 = 0;
-
-        for auth_id in overdue_ids.iter() {
-            let mut req = match load_auth_request(&env, auth_id) {
-                Some(r) => r,
-                None => continue,
-            };
-
-            // Skip requests that belong to a different insurer (#734). The
-            // overdue list is shared across all insurers, so a foreign
-            // insurer's request must be left completely untouched — not
-            // reassigned and not removed from the overdue list.
-            if req.insurer_id != insurer_id {
-                continue;
-            }
-
-            // Skip already-resolved or already-escalated requests.
-            let unresolved = matches!(
-                req.status,
-                AuthStatus::Submitted
-                    | AuthStatus::UnderReview
-                    | AuthStatus::MoreInfoNeeded
-                    | AuthStatus::PeerToPeerScheduled
-            );
-            if !unresolved {
-                remove_overdue_auth(&env, auth_id);
-                continue;
-            }
-
-            // Pick the next available reviewer (round-robin).
-            let reviewer_id = reviewer_ids
-                .get(reviewer_idx % reviewer_ids.len())
-                .ok_or(Error::ReviewerNotFound)?;
-            reviewer_idx += 1;
-
-            let reviewer = load_reviewer(&env, &reviewer_id).ok_or(Error::ReviewerNotFound)?;
-            if !reviewer.is_active {
-                continue;
-            }
-
-            let original_deadline = req.sla_deadline;
-            let breach_duration = now.saturating_sub(original_deadline);
-            let new_deadline = now + (ESCALATION_DEADLINE_HOURS * 3600);
-
-            req.status = AuthStatus::Escalated;
-            req.sla_deadline = new_deadline;
-            req.reviewer_id = Some(reviewer_id.clone());
-            req.reviewer_role = Some(reviewer.role.clone());
-            save_auth_request(&env, &req);
-
-            remove_overdue_auth(&env, auth_id);
-
-            env.events().publish(
-                (Symbol::new(&env, "Escalated"),),
-                (
-                    auth_id,
-                    reviewer_id,
-                    original_deadline,
-                    now,
-                    breach_duration,
-                    new_deadline,
-                ),
-            );
-
-            escalated_count += 1;
-        }
-
-        Ok(escalated_count)
-    }
-
-    /// Return the full appeal timeline for an authorization request.
-    pub fn get_appeal_history(
-        env: Env,
-        auth_request_id: u64,
-        requester: Address,
-    ) -> Result<Vec<Appeal>, Error> {
-        requester.require_auth();
-        let req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
-        require_request_reader(&env, &req, &requester)?;
-        Ok(load_appeals_for_auth(&env, auth_request_id))
-    }
-
-    /// Return the full review history for an authorization request.
-    pub fn get_review_history(
-        env: Env,
-        auth_request_id: u64,
-        requester: Address,
-    ) -> Result<Vec<ReviewRecord>, Error> {
-        requester.require_auth();
-        let req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?;
-        require_request_reader(&env, &req, &requester)?;
-        Ok(load_review_history(&env, auth_request_id))
-    }
-}
+        let req = load_auth_request(&env, auth_request_id).ok_or(Error::AuthRequestNotFound)?
