@@ -136,7 +136,7 @@ pub enum DataKey {
     ProviderHospital(Address, Address),
     /// Address of the doctor-registry contract consulted by `is_active_provider`.
     DoctorRegistry,
-    /// Per-authority trust flag used by `assert_admin_or_trusted`.
+    /// Addresses authorised to call `set_active` (e.g. healthcare-credentialing).
     TrustedAuthority(Address),
 }
 
@@ -401,6 +401,53 @@ impl ProviderRegistry {
         Ok(results)
     }
 
+    pub fn revoke_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
+        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
+        Self::assert_admin(&env, &admin)?;
+        let key = DataKey::Provider(provider.clone());
+        let mut profile: ProviderProfile = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::RecordNotFound)?;
+
+        profile.active = false;
+        profile.credential.revoked_at = Some(env.ledger().timestamp());
+        env.storage().persistent().set(&key, &profile);
+
+        env.events()
+            .publish((symbol_short!("rev_prov"), provider), symbol_short!("ok"));
+        Ok(())
+    }
+
+    /// Reactivate a previously revoked provider without altering their credential
+    /// anchor. Distinct from `register_provider`, which now rejects re-registration
+    /// of an existing address, and emits its own event for audit-trail clarity.
+    pub fn reactivate_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
+        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
+        Self::assert_admin(&env, &admin)?;
+        let key = DataKey::Provider(provider.clone());
+        let mut profile: ProviderProfile = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::RecordNotFound)?;
+
+        profile.active = true;
+        profile.credential.revoked_at = None;
+        env.storage().persistent().set(&key, &profile);
+
+        env.events()
+            .publish((symbol_short!("react_pr"), provider), symbol_short!("ok"));
+        Ok(())
+    }
+
+    // ── Internal helpers ──────────────────────────────────────────────────────
+
     pub fn is_provider(env: Env, provider: Address) -> bool {
         Self::is_provider_active(&env, &provider)
     }
@@ -463,6 +510,13 @@ impl ProviderRegistry {
         } else {
             false
         }
+    }
+
+    fn assert_initialized(env: &Env) -> Result<(), Error> {
+        if !env.storage().persistent().has(&DataKey::Initialized) {
+            return Err(Error::NotInitialized);
+        }
+        Ok(())
     }
 
     fn assert_not_initialized(env: &Env) -> Result<(), Error> {
