@@ -80,9 +80,11 @@ impl ZkEligibilityVerifier {
     ) {
         ttl_config::extend_instance_ttl(&env);
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage()
             .persistent()
             .set(&DataKey::ZkEligibilityContract, &zk_eligibility_contract);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
     }
 
     /// Submit a proof for `subject`, forwarding the circuit public inputs
@@ -103,7 +105,10 @@ impl ZkEligibilityVerifier {
             .persistent()
             .get(&DataKey::ZkEligibilityContract)
         {
-            Some(addr) => addr,
+            Some(addr) => {
+                ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
+                addr
+            }
             None => return false, // Not initialized; cannot verify
         };
         // Fail closed: any error from the target (missing, archived, trapping,
@@ -123,7 +128,10 @@ impl ZkEligibilityVerifier {
             .persistent()
             .get(&DataKey::ZkEligibilityContract)
         {
-            Some(addr) => addr,
+            Some(addr) => {
+                ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
+                addr
+            }
             None => return false, // Not initialized; cannot verify
         };
         // Fail closed: a missing, archived, trapping or interface-incompatible
@@ -149,12 +157,14 @@ impl ZkEligibilityVerifier {
             .persistent()
             .get(&DataKey::Admin)
             .ok_or(Error::NotInitialized)?;
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         if admin != stored_admin {
             return Err(Error::Unauthorized);
         }
         env.storage()
             .persistent()
             .set(&DataKey::ZkEligibilityContract, &zk_eligibility_contract);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
         Ok(())
     }
 }

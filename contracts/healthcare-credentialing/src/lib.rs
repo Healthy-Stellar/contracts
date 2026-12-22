@@ -261,7 +261,8 @@ impl HealthcareCredentialingSystem {
         require_admin(&env, &admin)?;
         env.storage()
             .persistent()
-            .set(&DataKey::AuthorizedVerifier(verifier), &true);
+            .set(&DataKey::AuthorizedVerifier(verifier.clone()), &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AuthorizedVerifier(verifier));
         Ok(())
     }
 
@@ -283,7 +284,8 @@ impl HealthcareCredentialingSystem {
         require_admin(&env, &admin)?;
         env.storage()
             .persistent()
-            .set(&DataKey::CommitteeMember(member), &true);
+            .set(&DataKey::CommitteeMember(member.clone()), &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CommitteeMember(member));
         Ok(())
     }
 
@@ -305,7 +307,8 @@ impl HealthcareCredentialingSystem {
         require_admin(&env, &admin)?;
         env.storage()
             .persistent()
-            .set(&DataKey::QualityRecorder(recorder), &true);
+            .set(&DataKey::QualityRecorder(recorder.clone()), &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::QualityRecorder(recorder));
         Ok(())
     }
 
@@ -367,9 +370,14 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         env.storage().persistent().set(
-            &DataKey::ProviderFacilityCase(provider_id, facility_id),
+            &DataKey::ProviderFacilityCase(provider_id.clone(), facility_id.clone()),
             &case_id,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityCase(provider_id, facility_id),
         );
 
         Ok(case_id)
@@ -413,9 +421,11 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::CaseDocuments(case_id), &docs);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CaseDocuments(case_id));
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         Ok(())
     }
 
@@ -461,6 +471,7 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::CaseVerifications(case_id), &records);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CaseVerifications(case_id));
 
         // Track the latest verification per credential type. Repeated verifications of
         // the same type overwrite the entry rather than adding to the completed count,
@@ -477,6 +488,7 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::VerifiedTypes(case_id), &verified_types);
+        ttl_config::extend_critical_ttl(&env, &DataKey::VerifiedTypes(case_id));
 
         // Derive the completed count from distinct required types that currently have a
         // positive result. A negative result on a required type removes it from the
@@ -496,6 +508,7 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         Ok(())
     }
 
@@ -528,6 +541,7 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::CaseSanctions(case_id), &checks);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CaseSanctions(case_id));
 
         if sanctions_found {
             case.status = CredentialingStatus::Denied;
@@ -535,6 +549,7 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         Ok(())
     }
 
@@ -568,12 +583,14 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::CasePeerReferences(case_id), &refs);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CasePeerReferences(case_id));
 
         if !recommended {
             case.status = CredentialingStatus::DeferredForMoreInfo;
             env.storage()
                 .persistent()
                 .set(&DataKey::Case(case_id), &case);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         }
         Ok(())
     }
@@ -646,9 +663,17 @@ impl HealthcareCredentialingSystem {
             ),
             &current,
         );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityPrivileges(
+                case.provider_id.clone(),
+                case.facility_id.clone(),
+            ),
+        );
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         Ok(())
     }
 
@@ -692,9 +717,11 @@ impl HealthcareCredentialingSystem {
                 justification,
             },
         );
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProvisionalRequest(request_id));
         env.storage()
             .persistent()
             .set(&DataKey::ProvisionalStatus(request_id), &Symbol::new(&env, "pending"));
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProvisionalStatus(request_id));
 
         let mut ids: Vec<u64> = env
             .storage()
@@ -706,8 +733,12 @@ impl HealthcareCredentialingSystem {
             .unwrap_or(Vec::new(&env));
         ids.push_back(request_id);
         env.storage().persistent().set(
-            &DataKey::ProviderFacilityProvisional(provider_id, facility_id),
+            &DataKey::ProviderFacilityProvisional(provider_id.clone(), facility_id.clone()),
             &ids,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityProvisional(provider_id, facility_id),
         );
 
         env.events().publish(
@@ -745,6 +776,7 @@ impl HealthcareCredentialingSystem {
             &DataKey::ProvisionalStatus(request_id),
             &Symbol::new(&env, "approved"),
         );
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProvisionalStatus(request_id));
         env.events().publish(
             (Symbol::new(&env, "provisional_approved"), request_id),
             request.provider_id,
@@ -779,6 +811,7 @@ impl HealthcareCredentialingSystem {
             &DataKey::ProvisionalStatus(request_id),
             &Symbol::new(&env, "denied"),
         );
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProvisionalStatus(request_id));
         env.events().publish(
             (Symbol::new(&env, "provisional_denied"), request_id),
             request.provider_id,
@@ -839,6 +872,10 @@ impl HealthcareCredentialingSystem {
             &DataKey::Activities(provider_id.clone(), facility_id.clone(), period),
             &records,
         );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::Activities(provider_id.clone(), facility_id.clone(), period),
+        );
 
         let mut periods: Vec<u32> = env
             .storage()
@@ -851,8 +888,12 @@ impl HealthcareCredentialingSystem {
         if !period_exists(&periods, period) {
             periods.push_back(period);
             env.storage().persistent().set(
-                &DataKey::ActivityPeriods(provider_id, facility_id),
+                &DataKey::ActivityPeriods(provider_id.clone(), facility_id.clone()),
                 &periods,
+            );
+            ttl_config::extend_critical_ttl(
+                &env,
+                &DataKey::ActivityPeriods(provider_id, facility_id),
             );
         }
         Ok(())
@@ -892,6 +933,7 @@ impl HealthcareCredentialingSystem {
                 initiated_by,
             },
         );
+        ttl_config::extend_critical_ttl(&env, &DataKey::FocusedReview(review_id));
         Ok(review_id)
     }
 
@@ -924,6 +966,7 @@ impl HealthcareCredentialingSystem {
                 notification_sent,
             },
         );
+        ttl_config::extend_critical_ttl(&env, &DataKey::Recredentialing(schedule_id));
 
         let mut ids: Vec<u64> = env
             .storage()
@@ -935,8 +978,12 @@ impl HealthcareCredentialingSystem {
             .unwrap_or(Vec::new(&env));
         ids.push_back(schedule_id);
         env.storage().persistent().set(
-            &DataKey::ProviderFacilityRecredentialings(provider_id, facility_id),
+            &DataKey::ProviderFacilityRecredentialings(provider_id.clone(), facility_id.clone()),
             &ids,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityRecredentialings(provider_id, facility_id),
         );
 
         Ok(schedule_id)
@@ -1008,9 +1055,17 @@ impl HealthcareCredentialingSystem {
             &DataKey::ProviderFacilityPrivileges(provider_id.clone(), facility_id.clone()),
             &privileges,
         );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityPrivileges(provider_id.clone(), facility_id.clone()),
+        );
         env.storage().persistent().set(
-            &DataKey::ProviderFacilitySuspensions(provider_id, facility_id),
+            &DataKey::ProviderFacilitySuspensions(provider_id.clone(), facility_id.clone()),
             &history,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilitySuspensions(provider_id, facility_id),
         );
         Ok(())
     }
@@ -1072,9 +1127,17 @@ impl HealthcareCredentialingSystem {
             &DataKey::ProviderFacilityPrivileges(provider_id.clone(), facility_id.clone()),
             &privileges,
         );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityPrivileges(provider_id.clone(), facility_id.clone()),
+        );
         env.storage().persistent().set(
-            &DataKey::ProviderFacilityReinstatements(provider_id, facility_id),
+            &DataKey::ProviderFacilityReinstatements(provider_id.clone(), facility_id.clone()),
             &history,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityReinstatements(provider_id, facility_id),
         );
         Ok(())
     }
@@ -1088,12 +1151,11 @@ impl HealthcareCredentialingSystem {
         provider_id: Address,
         facility_id: Address,
     ) -> Vec<Privilege> {
+        let key = DataKey::ProviderFacilityPrivileges(provider_id, facility_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::ProviderFacilityPrivileges(
-                provider_id,
-                facility_id,
-            ))
+            .get(&key)
             .unwrap_or(Vec::new(&env))
     }
 
@@ -1215,9 +1277,14 @@ impl HealthcareCredentialingSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
         env.storage().persistent().set(
             &DataKey::ActiveRecredentialingCases(provider_id.clone(), facility_id.clone()),
             &case_id,
+        );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ActiveRecredentialingCases(provider_id, facility_id),
         );
 
         Ok(case_id)
@@ -1278,6 +1345,10 @@ impl HealthcareCredentialingSystem {
                 &DataKey::ProviderFacilityPrivileges(provider_id.clone(), facility_id.clone()),
                 &privileges,
             );
+            ttl_config::extend_critical_ttl(
+                &env,
+                &DataKey::ProviderFacilityPrivileges(provider_id, facility_id),
+            );
 
             // Update case status
             let mut updated_case = case;
@@ -1285,6 +1356,7 @@ impl HealthcareCredentialingSystem {
             env.storage()
                 .persistent()
                 .set(&DataKey::Case(active_case_id), &updated_case);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Case(active_case_id));
         }
 
         Ok(())
@@ -1341,18 +1413,28 @@ impl HealthcareCredentialingSystem {
             ),
             &privileges,
         );
+        ttl_config::extend_critical_ttl(
+            &env,
+            &DataKey::ProviderFacilityPrivileges(
+                case.provider_id.clone(),
+                case.facility_id.clone(),
+            ),
+        );
         env.storage()
             .persistent()
             .set(&DataKey::Case(case_id), &case);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Case(case_id));
 
         Ok(())
     }
 }
 
 fn get_case(env: &Env, case_id: u64) -> Result<CredentialingCase, Error> {
+    let key = DataKey::Case(case_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&DataKey::Case(case_id))
+        .get(&key)
         .ok_or(Error::CaseNotFound)
 }
 
@@ -1369,17 +1451,15 @@ fn require_admin(env: &Env, caller: &Address) -> Result<(), Error> {
 }
 
 fn is_authorized_verifier(env: &Env, addr: &Address) -> bool {
-    env.storage()
-        .persistent()
-        .get(&DataKey::AuthorizedVerifier(addr.clone()))
-        .unwrap_or(false)
+    let key = DataKey::AuthorizedVerifier(addr.clone());
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key).unwrap_or(false)
 }
 
 fn is_committee_member(env: &Env, addr: &Address) -> bool {
-    env.storage()
-        .persistent()
-        .get(&DataKey::CommitteeMember(addr.clone()))
-        .unwrap_or(false)
+    let key = DataKey::CommitteeMember(addr.clone());
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key).unwrap_or(false)
 }
 
 /// A recorder is authorized to log clinical activity for a facility if it is the
@@ -1389,10 +1469,9 @@ fn is_quality_recorder(env: &Env, recorder: &Address, facility_id: &Address) -> 
     if recorder == facility_id && is_registered_facility(env, facility_id) {
         return true;
     }
-    env.storage()
-        .persistent()
-        .get(&DataKey::QualityRecorder(recorder.clone()))
-        .unwrap_or(false)
+    let key = DataKey::QualityRecorder(recorder.clone());
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key).unwrap_or(false)
 }
 
 /// Verify a facility against the hospital registry contract, if one is configured.
