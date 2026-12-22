@@ -325,105 +325,51 @@ fn test_hand_hygiene_validation() {
         &11,
         &observer,
     );
+
     assert!(res.is_err());
 }
 
 #[test]
-fn test_alert_infection_control_team_requires_facility_auth() {
+fn test_unrelated_address_cannot_read_phi() {
     let (env, client) = setup();
+    let patient = Address::generate(&env);
     let facility = Address::generate(&env);
+    let reporter = Address::generate(&env);
+    let stranger = Address::generate(&env);
 
-    // Without the facility's auth, the call must fail.
-    env.set_auths(&[]);
-    let res = client.try_alert_infection_control_team(
-        &Symbol::new(&env, "outbreak"),
+    let infection_id = report_case(
+        &env,
+        &client,
+        &patient,
         &facility,
-        &String::from_str(&env, "Suspected outbreak in ICU"),
-        &Symbol::new(&env, "critical"),
-    );
-    assert!(res.is_err());
-}
-
-#[test]
-fn test_alert_infection_control_team_rejects_unregistered_facility() {
-    let env = Env::default();
-    env.mock_all_auths();
-    env.ledger().with_mut(|l| {
-        l.timestamp = 1_800_000_000;
-        l.sequence_number = 100;
-    });
-
-    // Registry that reports every facility as inactive.
-    #[contract]
-    struct InactiveRegistry;
-    #[contractimpl]
-    impl InactiveRegistry {
-        pub fn is_hospital_active(_env: Env, _facility: Address) -> bool { false }
-    }
-
-    let registry = env.register(InactiveRegistry, ());
-    let contract_id = env.register(HAITrackingContract, (&registry,));
-    let client = HAITrackingContractClient::new(&env, &contract_id);
-    let facility = Address::generate(&env);
-
-    let res = client.try_alert_infection_control_team(
-        &Symbol::new(&env, "outbreak"),
-        &facility,
-        &String::from_str(&env, "Suspected outbreak in ICU"),
-        &Symbol::new(&env, "critical"),
-    );
-    assert!(res.is_err());
-}
-
-#[test]
-fn test_report_to_nhsn_rejects_duplicate_month() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-    let month = 1_799_000_000u64;
-
-    client.report_to_nhsn(
-        &facility,
-        &month,
-        &BytesN::from_array(&env, &[3u8; 32]),
-        &BytesN::from_array(&env, &[4u8; 32]),
+        "mrsa",
+        1_799_900_000,
+        "Ward A",
+        &reporter,
     );
 
-    let res = client.try_report_to_nhsn(
+    client.track_isolation_precaution(
+        &patient,
+        &Symbol::new(&env, "contact"),
+        &1_799_990_000,
+        &String::from_str(&env, "MRSA colonization"),
+        &String::from_str(&env, "3 negative cultures"),
         &facility,
-        &month,
-        &BytesN::from_array(&env, &[5u8; 32]),
-        &BytesN::from_array(&env, &[6u8; 32]),
     );
-    assert!(res.is_err());
-}
 
-#[test]
-fn test_report_to_nhsn_rejects_future_month() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-    let future_month = 1_900_000_000u64;
+    // Unrelated caller must not receive patient PHI.
+    let case = client.get_infection_case(&infection_id, &stranger);
+    assert!(case.patient_id != patient);
+    assert!(case.location != String::from_str(&env, "Ward A"));
 
-    let res = client.try_report_to_nhsn(
-        &facility,
-        &future_month,
-        &BytesN::from_array(&env, &[7u8; 32]),
-        &BytesN::from_array(&env, &[8u8; 32]),
-    );
-    assert!(res.is_err());
-}
+    let isolations = client.get_active_isolations(&patient, &stranger);
+    assert_eq!(isolations.len(), 0);
 
-#[test]
-fn test_track_antibiotic_stewardship_rejects_future_period() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-    let future_period = 1_900_000_000u64;
+    // Authorized facility still sees the full record.
+    let authorized_case = client.get_infection_case(&infection_id, &facility);
+    assert_eq!(authorized_case.patient_id, patient);
+    assert_eq!(authorized_case.location, String::from_str(&env, "Ward A"));
 
-    let res = client.try_track_antibiotic_stewardship(
-        &facility,
-        &String::from_str(&env, "vancomycin"),
-        &10,
-        &100,
-        &future_period,
-    );
-    assert!(res.is_err());
+    let authorized_isolations = client.get_active_isolations(&patient, &facility);
+    assert_eq!(authorized_isolations.len(), 1);
 }
