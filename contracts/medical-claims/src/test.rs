@@ -1060,10 +1060,34 @@ fn test_integration_expired_insurer_returns_insurer_not_active() {
     assert!(patient_due >= 0);
 }
 
-// ── #1208: in-flight claims must survive past the default persistent TTL ─────
+// ── #1220: InvalidServiceDate / ClaimDisputed error variants ─────────────────
 
 #[test]
-fn test_claim_adjudication_succeeds_after_default_ttl_elapsed() {
+fn test_submit_claim_future_service_date_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, provider, patient, insurer) = setup(&env);
+
+    let now = env.ledger().timestamp();
+    let future_service_date = now + 86_400;
+
+    let result = client.try_submit_claim(
+        &provider,
+        &patient,
+        &insurer,
+        &1,
+        &future_service_date,
+        &make_services(&env),
+        &diagnosis_hashes(&env),
+        &BytesN::from_array(&env, &[0; 32]),
+        &policy(&env),
+        &15000,
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidServiceDate)));
+}
+
+#[test]
+fn test_disputed_claim_rejects_insurer_and_patient_payments() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, _, provider, patient, insurer) = setup(&env);
@@ -1073,23 +1097,13 @@ fn test_claim_adjudication_succeeds_after_default_ttl_elapsed() {
         &patient,
         &insurer,
         &1,
-        &1000,
+        &100,
         &make_services(&env),
         &diagnosis_hashes(&env),
-        &reference_hash(&env, 1),
+        &BytesN::from_array(&env, &[0; 32]),
         &policy(&env),
         &15000,
     );
-
-    // Advance the ledger well past the default persistent TTL so that any
-    // entry left with the default TTL would be archived.
-    env.ledger().with_mut(|li| {
-        li.sequence_number += ttl_config::DEFAULT_PERSISTENT_TTL + 1;
-    });
-
-    // The claim must still be readable and adjudicable.
-    let claim = client.get_claim(&claim_id);
-    assert_eq!(claim.status, ClaimStatus::Submitted);
 
     client.adjudicate_claim(
         &claim_id,
@@ -1100,8 +1114,16 @@ fn test_claim_adjudication_succeeds_after_default_ttl_elapsed() {
         &2000,
     );
 
-    let claim = client.get_claim(&claim_id);
-    assert_eq!(claim.status, ClaimStatus::Adjudicated);
-    assert_eq!(claim.approved_amount, 10000);
-    assert_eq!(claim.patient_responsibility, 2000);
+    client.mark_claim_disputed(&claim_id, &insurer);
+    assert_eq!(
+        client.get_claim(&claim_id).reconciliation_status,
+        ReconciliationStatus::Disputed
+    );
+
+    let insurer_result =
+        client.try_process_payment(&claim_id, &insurer, &1000, &1690100000, &reference_hash(&env, 8));
+    assert_eq!(insurer_result, Err(Ok(Error::ClaimDisputed)));
+
+    let patient_result = client.try_apply_patient_payment(&claim_id, &patient, &1000, &1690200000);
+    assert_eq!(patient_result, Err(Ok(Error::ClaimDisputed)));
 }

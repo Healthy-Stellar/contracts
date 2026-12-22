@@ -212,9 +212,10 @@ pub fn save_usage_record(env: &Env, record: &UsageRecord) {
 // -----------------------------------------------------------------------
 
 pub fn save_reviewer(env: &Env, reviewer: &Reviewer) {
-    let reviewer_key = DataKey::Reviewer(reviewer.reviewer_id.clone());
-    env.storage().persistent().set(&reviewer_key, reviewer);
-    ttl_config::extend_operational_ttl(env, &reviewer_key);
+    env.storage().persistent().set(
+        &DataKey::Reviewer(reviewer.insurer_id.clone(), reviewer.reviewer_id.clone()),
+        reviewer,
+    );
 
     // Add to insurer's reviewer list
     let list_key = DataKey::InsurerReviewers(reviewer.insurer_id.clone());
@@ -223,7 +224,7 @@ pub fn save_reviewer(env: &Env, reviewer: &Reviewer) {
         .persistent()
         .get(&list_key)
         .unwrap_or(Vec::new(env));
-    
+
     let mut already_listed = false;
     for r in reviewers.iter() {
         if r == reviewer.reviewer_id {
@@ -238,10 +239,10 @@ pub fn save_reviewer(env: &Env, reviewer: &Reviewer) {
     }
 }
 
-pub fn load_reviewer(env: &Env, reviewer_id: &Address) -> Option<Reviewer> {
-    let key = DataKey::Reviewer(reviewer_id.clone());
-    ttl_config::extend_operational_ttl_if_exists(env, &key);
-    env.storage().persistent().get(&key)
+pub fn load_reviewer(env: &Env, insurer_id: &Address, reviewer_id: &Address) -> Option<Reviewer> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Reviewer(insurer_id.clone(), reviewer_id.clone()))
 }
 
 pub fn load_insurer_reviewers(env: &Env, insurer_id: &Address) -> Vec<Address> {
@@ -268,13 +269,43 @@ pub fn remove_insurer_reviewer(env: &Env, insurer_id: &Address, reviewer_id: &Ad
             filtered.push_back(r);
         }
     }
-    env.storage().persistent().set(&key, &filtered);
-    ttl_config::extend_operational_ttl(env, &key);
+    env.storage()
+        .persistent()
+        .set(&DataKey::InsurerReviewers(insurer_id.clone()), &filtered);
+
+    // Only remove the reviewer record if it belongs to this insurer.
+    if let Some(existing) = load_reviewer(env, insurer_id, reviewer_id) {
+        if existing.insurer_id == *insurer_id {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Reviewer(insurer_id.clone(), reviewer_id.clone()));
+        }
+    }
 }
 
-pub fn update_reviewer_case_count(env: &Env, reviewer_id: &Address, delta: i32) -> Result<(), crate::types::Error> {
-    let mut reviewer: Reviewer = load_reviewer(env, reviewer_id)
+pub fn update_reviewer_case_count(
+    env: &Env,
+    insurer_id: &Address,
+    reviewer_id: &Address,
+    delta: i32,
+) -> Result<(), crate::types::Error> {
+    let mut reviewer: Reviewer = load_reviewer(env, insurer_id, reviewer_id)
         .ok_or(crate::types::Error::ReviewerNotFound)?;
 
     if delta > 0 {
-        if reviewer.current_cases + delta as u32 > reviewer.max_cases {
+        let new_cases = reviewer
+            .current_cases
+            .checked_add(delta as u32)
+            .ok_or(crate::types::Error::SLAViolation)?;
+        if new_cases > reviewer.max_cases {
+            return Err(crate::types::Error::SLAViolation);
+        }
+        reviewer.current_cases = new_cases;
+    } else if delta < 0 {
+        let decrement = delta.unsigned_abs();
+        reviewer.current_cases = reviewer.current_cases.saturating_sub(decrement);
+    }
+
+    save_reviewer(env, &reviewer);
+    Ok(())
+}
