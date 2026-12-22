@@ -803,6 +803,49 @@ impl MedicalDeviceRegistry {
         Ok(implants)
     }
 
+    /// Grant a provider access to the patient's implant history.
+    ///
+    /// `expires_at == 0` means the consent does not expire.
+    pub fn grant_implant_access(
+        env: Env,
+        patient: Address,
+        provider: Address,
+        expires_at: u64,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        patient.require_auth();
+
+        let key = DataKey::PatientConsent(patient.clone(), provider.clone());
+        env.storage().persistent().set(&key, &expires_at);
+        ttl_config::extend_critical_ttl(&env, &key);
+
+        env.events().publish(
+            (Symbol::new(&env, "implant_access_granted"),),
+            (patient, provider, expires_at),
+        );
+        Ok(())
+    }
+
+    /// Revoke a provider's access to the patient's implant history.
+    pub fn revoke_implant_access(
+        env: Env,
+        patient: Address,
+        provider: Address,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        patient.require_auth();
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PatientConsent(patient.clone(), provider.clone()));
+
+        env.events().publish(
+            (Symbol::new(&env, "implant_access_revoked"),),
+            (patient, provider),
+        );
+        Ok(())
+    }
+
     /// Verify that `requester` may read `patient_id`'s implant records.
     ///
     /// Allowed when the requester is the patient, the implanting provider of at
@@ -833,10 +876,13 @@ impl MedicalDeviceRegistry {
 
     /// Check whether `provider` holds recorded consent for `patient`.
     fn has_patient_consent(env: &Env, patient: &Address, provider: &Address) -> bool {
-        let key = DataKey::PatientConsent(patient.clone(), provider.clone());
-        let consent = env.storage().persistent().get(&key).unwrap_or(false);
-        ttl_config::extend_critical_ttl_if_exists(env, &key);
-        consent
+        let expires_at: Option<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PatientConsent(patient.clone(), provider.clone()));
+        expires_at
+            .map(|expiry| expiry == 0 || expiry > env.ledger().timestamp())
+            .unwrap_or(false)
     }
 
     /// Retrieve all recalls associated with a specific device ID.
