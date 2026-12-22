@@ -254,6 +254,56 @@ fn test_execute_after_timelock_passes_governance_checks() {
     }
 }
 
+#[test]
+fn test_proposal_approved_near_voting_deadline_can_execute_after_timelock() {
+    let (env, signers, client) = setup(3, 2);
+    let s0 = signers.get(0).unwrap();
+    let s1 = signers.get(1).unwrap();
+    let metadata = release_metadata(&env);
+    let metadata_hash = metadata_hash(&env, &metadata);
+    let id = client.propose_upgrade(&s0, &dummy_hash(&env), &metadata, &metadata_hash, &0u32);
+
+    // Approve at 6.9 days, leaving too little time under the old proposal-based deadline.
+    env.ledger().with_mut(|li| {
+        li.timestamp += VOTING_WINDOW - 8_640;
+    });
+    client.vote_upgrade(&s1, &id);
+    client.approve_artifact_metadata(&s0, &metadata_hash);
+
+    // At day 7.9 the timelock has elapsed, although the original voting window has ended.
+    env.ledger().with_mut(|li| {
+        li.timestamp += TIMELOCK_DELAY;
+    });
+    let result = client.try_execute_upgrade(&s0, &id);
+    match result {
+        Err(Ok(e)) => panic!("execution rejected: {e:?}"),
+        _ => {}
+    }
+}
+
+#[test]
+fn test_threshold_one_proposal_is_approved_and_executable() {
+    let (env, signers, client) = setup(1, 1);
+    let s0 = signers.get(0).unwrap();
+    let metadata = release_metadata(&env);
+    let metadata_hash = metadata_hash(&env, &metadata);
+    let id = client.propose_upgrade(&s0, &dummy_hash(&env), &metadata, &metadata_hash, &0u32);
+
+    let proposal = client.get_proposal(&id);
+    assert_eq!(proposal.status, ProposalStatus::Approved);
+    assert_eq!(proposal.approved_at, env.ledger().timestamp());
+    client.approve_artifact_metadata(&s0, &metadata_hash);
+    env.ledger().with_mut(|li| {
+        li.timestamp += TIMELOCK_DELAY + 1;
+    });
+
+    let result = client.try_execute_upgrade(&s0, &id);
+    match result {
+        Err(Ok(e)) => panic!("execution rejected: {e:?}"),
+        _ => {}
+    }
+}
+
 // ── cancellation ──────────────────────────────────────────────────────────────
 
 #[test]
@@ -398,7 +448,9 @@ fn test_execute_expired_returns_error() {
     let metadata_hash = metadata_hash(&env, &metadata);
     let id = client.propose_upgrade(&s0, &dummy_hash(&env), &metadata, &metadata_hash, &0u32);
     client.vote_upgrade(&s1, &id);
-    env.ledger().with_mut(|li| { li.timestamp += VOTING_WINDOW + 1; });
+    env.ledger().with_mut(|li| {
+        li.timestamp += TIMELOCK_DELAY + EXECUTION_WINDOW + 1;
+    });
     let err = client.try_execute_upgrade(&s0, &id).unwrap_err().unwrap();
     assert_eq!(err, Error::Expired);
 }
