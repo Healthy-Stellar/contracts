@@ -1059,3 +1059,49 @@ fn test_integration_expired_insurer_returns_insurer_not_active() {
     assert!(insurer_due >= 0);
     assert!(patient_due >= 0);
 }
+
+// ── #1208: in-flight claims must survive past the default persistent TTL ─────
+
+#[test]
+fn test_claim_adjudication_succeeds_after_default_ttl_elapsed() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, provider, patient, insurer) = setup(&env);
+
+    let claim_id = client.submit_claim(
+        &provider,
+        &patient,
+        &insurer,
+        &1,
+        &1000,
+        &make_services(&env),
+        &diagnosis_hashes(&env),
+        &reference_hash(&env, 1),
+        &policy(&env),
+        &15000,
+    );
+
+    // Advance the ledger well past the default persistent TTL so that any
+    // entry left with the default TTL would be archived.
+    env.ledger().with_mut(|li| {
+        li.sequence_number += ttl_config::DEFAULT_PERSISTENT_TTL + 1;
+    });
+
+    // The claim must still be readable and adjudicable.
+    let claim = client.get_claim(&claim_id);
+    assert_eq!(claim.status, ClaimStatus::Submitted);
+
+    client.adjudicate_claim(
+        &claim_id,
+        &insurer,
+        &approved_line(&env),
+        &Vec::new(&env),
+        &10000,
+        &2000,
+    );
+
+    let claim = client.get_claim(&claim_id);
+    assert_eq!(claim.status, ClaimStatus::Adjudicated);
+    assert_eq!(claim.approved_amount, 10000);
+    assert_eq!(claim.patient_responsibility, 2000);
+}

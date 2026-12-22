@@ -285,6 +285,7 @@ impl ReferralContract {
         validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -331,6 +332,7 @@ impl ReferralContract {
         }
         receiving_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -398,6 +400,7 @@ impl ReferralContract {
         validate_nonzero_address(&provider_id).map_err(|_| Error::InvalidAddress)?;
         provider_id.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -478,6 +481,7 @@ impl ReferralContract {
         validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -526,6 +530,7 @@ impl ReferralContract {
         validate_nonzero_address(&from_provider).map_err(|_| Error::InvalidAddress)?;
         from_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let referral: Referral = env
             .storage()
             .persistent()
@@ -559,6 +564,7 @@ impl ReferralContract {
         validate_nonzero_address(&requesting_provider).map_err(|_| Error::InvalidAddress)?;
         requesting_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let referral: Referral = env
             .storage()
             .persistent()
