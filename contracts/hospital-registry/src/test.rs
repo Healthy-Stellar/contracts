@@ -520,3 +520,60 @@ fn test_set_hospital_config_rejects_non_owner_non_admin() {
     let result = client.try_set_hospital_config(&stranger, &hospital_wallet, &config);
     assert_eq!(result, Err(Ok(ContractError::HospitalNotFound)));
 }
+
+#[test]
+fn test_config_update_event_emits_hashes_not_tax_id() {
+    let env = Env::default();
+    let contract_id = env.register(HospitalRegistry, (&Address::generate(&env),));
+    let client = HospitalRegistryClient::new(&env, &contract_id);
+
+    let hospital_wallet = Address::generate(&env);
+    env.mock_all_auths();
+
+    register_hospital_with_anchor(&env, &client, &hospital_wallet);
+
+    let config = sample_config(&env);
+    let tax_id = config.billing.tax_id.clone();
+    client.set_hospital_config(&hospital_wallet, &hospital_wallet, &config);
+
+    let events_before = env.events().all().len();
+
+    let mut departments: Vec<Department> = Vec::new(&env);
+    departments.push_back(Department {
+        name: String::from_str(&env, "Oncology"),
+        head: String::from_str(&env, "Dr. Kim"),
+        contact: String::from_str(&env, "onco@rmc.org"),
+    });
+    client.update_departments(&hospital_wallet, &hospital_wallet, &departments);
+
+    let events = env.events().all();
+    assert!(events.len() > events_before);
+
+    // The audit event for the config update carries exactly two BytesN<32>
+    // hashes (old and new config) and never the billing tax_id.
+    let mut found_audit_event = false;
+    for (_, _, data) in events.iter() {
+        let xdr = data.to_xdr(&env);
+        assert!(
+            !xdr.windows(tax_id.len() as usize).any(|w| w == tax_id.to_xdr(&env).as_slice()),
+            "config update event must not leak the billing tax_id"
+        );
+        let decoded: Vec<Val> = match Vec::<Val>::try_from_val(&env, &data) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if decoded.len() != 2 {
+            continue;
+        }
+        let first = decoded.get(0).unwrap();
+        let second = decoded.get(1).unwrap();
+        if let (Ok(a), Ok(b)) = (
+            BytesN::<32>::try_from_val(&env, &first),
+            BytesN::<32>::try_from_val(&env, &second),
+        ) {
+            found_audit_event = true;
+            assert_ne!(a, b, "old and new config hashes should differ");
+        }
+    }
+    assert!(found_audit_event, "expected an audit event with two BytesN<32> hashes");
+}

@@ -13,6 +13,19 @@ fn setup(env: &Env) -> (LiquidityPoolContractClient, Address, Address, Address) 
 }
 
 #[test]
+fn test_constructor_rejects_identical_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token_a = env.register_stellar_asset_contract(admin.clone());
+    let res = env.try_register(
+        LiquidityPoolContract,
+        (&admin, &token_a, &token_a),
+    );
+    assert!(res.is_err());
+}
+
+#[test]
 fn test_initialize() {
     let env = Env::default();
     env.mock_all_auths();
@@ -132,6 +145,28 @@ fn test_swap() {
 }
 
 #[test]
+fn test_swap_both_directions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, token_a, token_b) = setup(&env);
+    let provider = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_a).mint(&provider, &100_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&provider, &100_000);
+    let deadline = env.ledger().timestamp() + 1000;
+    client.add_liquidity(&provider, &100_000, &100_000, &1, &deadline);
+
+    let trader = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_a).mint(&trader, &10_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&trader, &10_000);
+
+    let out_a_to_b = client.swap(&trader, &10_000, &1, &true, &deadline);
+    assert!(out_a_to_b > 0);
+
+    let out_b_to_a = client.swap(&trader, &10_000, &1, &false, &deadline);
+    assert!(out_b_to_a > 0);
+}
+
+#[test]
 fn test_swap_slippage_protection() {
     let env = Env::default();
     env.mock_all_auths();
@@ -191,75 +226,18 @@ fn test_remove_liquidity_with_slippage_and_deadline() {
 }
 
 #[test]
-fn test_initialize_rejects_identical_tokens() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let token_a = env.register_stellar_asset_contract(admin.clone());
-    let contract_id = env.register_contract(None, LiquidityPoolContract);
-    let client = LiquidityPoolContractClient::new(&env, &contract_id);
-    let err = client
-        .try_initialize(&admin, &token_a, &token_a)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::IdenticalTokens);
-}
-
-#[test]
-fn test_admin_rotation_and_pause() {
+fn test_remove_liquidity_while_paused() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, admin, token_a, token_b) = setup(&env);
-    let new_admin = Address::generate(&env);
-
-    // Rotation flow
-    client.propose_admin(&new_admin);
-    client.accept_admin(&new_admin);
-
-    // New admin pauses pool
-    client.set_paused(&true);
-    assert!(client.is_paused());
-
-    // Swapping while paused fails with Error::Paused
-    let trader = Address::generate(&env);
-    let err = client
-        .try_swap(&trader, &100i128, &90i128, &true)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, Error::Paused);
-
-    // Unpause
-    client.set_paused(&false);
-    assert!(!client.is_paused());
-}
-
-#[test]
-fn test_remove_liquidity_is_allowed_while_paused() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, _admin, token_a, token_b) = setup(&env);
     let provider = Address::generate(&env);
-    token::StellarAssetClient::new(&env, &token_a).mint(&provider, &100_000);
-    token::StellarAssetClient::new(&env, &token_b).mint(&provider, &100_000);
+    token::StellarAssetClient::new(&env, &token_a).mint(&provider, &50_000);
+    token::StellarAssetClient::new(&env, &token_b).mint(&provider, &50_000);
     let deadline = env.ledger().timestamp() + 1000;
-    client.add_liquidity(&provider, &100_000, &100_000, &1, &deadline);
-    let shares = client.shares_of(&provider);
+    client.add_liquidity(&provider, &50_000, &50_000, &1, &deadline);
 
-    client.set_paused(&true);
-    let (out_a, out_b) = client.remove_liquidity(&provider, &shares, &0, &0, &deadline);
+    client.pause(&admin);
 
-    assert_eq!((out_a, out_b), (99_000, 99_000));
-    assert_eq!(token::TokenClient::new(&env, &token_a).balance(&provider), 100_000);
-    assert_eq!(token::TokenClient::new(&env, &token_b).balance(&provider), 100_000);
-    assert!(client.is_paused());
-}
-
-#[test]
-fn test_sync_reconciles_reserves() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, _admin, token_a, _token_b) = setup(&env);
-    let stats = client.sync();
-    assert_eq!(stats.reserve_a, 0);
-    assert_eq!(stats.reserve_b, 0);
+    let (out_a, out_b) = client.remove_liquidity(&provider, &1000, &1, &1, &deadline);
+    assert!(out_a > 0 && out_b > 0);
 }

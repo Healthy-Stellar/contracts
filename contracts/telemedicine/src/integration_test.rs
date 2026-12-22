@@ -62,11 +62,14 @@ fn schedule_and_start_session(
         &true,
         &false,
     );
+    client.confirm_patient_location(
+        &visit_id,
+        patient,
+        &String::from_str(env, patient_state),
+    );
     client.start_virtual_session(
         &visit_id,
         provider,
-        &1_700_000_010u64,
-        &String::from_str(env, patient_state),
         &String::from_str(env, provider_state),
     );
     visit_id
@@ -131,11 +134,10 @@ fn test_e2e_unlicensed_provider_blocked_at_session_start() {
     );
 
     // start_virtual_session checks eligibility — must fail.
+    client.confirm_patient_location(&visit_id, &patient, &String::from_str(&env, "NY"));
     let result = client.try_start_virtual_session(
         &visit_id,
         &provider,
-        &1_700_000_010u64,
-        &String::from_str(&env, "NY"),
         &String::from_str(&env, "CA"),
     );
     assert!(
@@ -228,7 +230,7 @@ fn test_e2e_prescribe_after_session_end() {
     let visit_id = schedule_and_start_session(&env, &client, &patient, &provider, "NY", "NY");
 
     // End the session.
-    client.end_virtual_session(&visit_id, &provider, &1_700_001_000u64, &30);
+    client.end_virtual_session(&visit_id, &provider);
 
     let rx = PrescriptionRequest {
         medication_name: String::from_str(&env, "Aspirin"),

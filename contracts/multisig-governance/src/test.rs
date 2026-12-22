@@ -36,6 +36,23 @@ fn setup_with_quorum(
     (env, signers, client)
 }
 
+fn try_construct(
+    env: &Env,
+    signers: &Vec<Address>,
+    threshold: u32,
+    ttl_seconds: u64,
+    quorum_min: u32,
+) -> Result<Result<(), Error>, soroban_sdk::InvokeError> {
+    env.try_invoke_contract::<(), Error>(
+        &env.register(
+            MultisigGovernance,
+            (signers, &threshold, &ttl_seconds, &quorum_min),
+        ),
+        &soroban_sdk::Symbol::new(env, "__constructor"),
+        soroban_sdk::vec![env],
+    )
+}
+
 fn payload(env: &Env) -> Bytes {
     Bytes::from_slice(env, b"export_all_records")
 }
@@ -63,17 +80,70 @@ fn test_constructor_atomic_init() {
 }
 
 #[test]
-#[should_panic]
-fn test_invalid_threshold_panics() {
+fn test_invalid_threshold_returns_error() {
     let env = Env::default();
     env.mock_all_auths();
     let signers = make_signers(&env, 2);
 
     // threshold (3) exceeds the number of signers, so the constructor rejects it.
-    env.register(
-        MultisigGovernance,
-        (&signers, &3u32, &3600u64, &2u32),
-    );
+    let err = try_construct(&env, &signers, 3, 3600, 2)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, Error::InvalidThreshold);
+}
+
+#[test]
+fn test_constructor_rejects_duplicate_signers() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(a.clone());
+    signers.push_back(a);
+    signers.push_back(b);
+
+    // [A, A, B] with threshold 3 would deadlock forever if accepted.
+    let err = try_construct(&env, &signers, 3, 3600, 2)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, Error::DuplicateSigner);
+}
+
+#[test]
+fn test_constructor_rejects_zero_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = make_signers(&env, 3);
+
+    let err = try_construct(&env, &signers, 2, 0, 2)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, Error::InvalidTtl);
+}
+
+#[test]
+fn test_constructor_rejects_ttl_above_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = make_signers(&env, 3);
+
+    let err = try_construct(&env, &signers, 2, MAX_TTL + 1, 2)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, Error::InvalidTtl);
+}
+
+#[test]
+fn test_constructor_rejects_empty_signers() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers: Vec<Address> = Vec::new(&env);
+
+    let err = try_construct(&env, &signers, 1, 3600, 1)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, Error::NoSigners);
 }
 
 // ── propose ───────────────────────────────────────────────────────────────────
@@ -429,6 +499,29 @@ fn test_quorum_change_requires_threshold_approval() {
     client.propose_quorum_change(&s0, &3);
     client.approve_signer_change(&s1);
     assert_eq!(client.get_quorum_min(), 3);
+}
+
+#[test]
+fn test_set_ttl_change_updates_stored_ttl() {
+    let (_env, signers, client) = setup_with_quorum(3, 2, 2);
+    let s0 = signers.get(0).unwrap();
+    let s1 = signers.get(1).unwrap();
+
+    client.propose_signer_change(&s0, &SignerChangeKind::SetTtl(7200), &s0);
+    client.approve_signer_change(&s1);
+    assert_eq!(client.get_ttl_seconds(), 7200);
+}
+
+#[test]
+fn test_set_ttl_change_rejects_out_of_range_value() {
+    let (_env, signers, client) = setup(3, 2);
+    let s0 = signers.get(0).unwrap();
+
+    let zero = client.try_propose_signer_change(&s0, &SignerChangeKind::SetTtl(0), &s0);
+    assert_eq!(zero, Err(Ok(Error::InvalidTtl)));
+    let too_large =
+        client.try_propose_signer_change(&s0, &SignerChangeKind::SetTtl(MAX_TTL + 1), &s0);
+    assert_eq!(too_large, Err(Ok(Error::InvalidTtl)));
 }
 
 #[test]

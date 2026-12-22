@@ -23,6 +23,8 @@ pub enum Error {
     CarePlanContractNotConfigured = 13,
     OutcomeNotLinked = 14,
     DietContraindicatedWithMedication = 15,
+    /// Prescription lookup failed; the contraindication check fails closed.
+    ContraindicationCheckFailed = 16,
 }
 
 // -----------------------------------------------------------------------

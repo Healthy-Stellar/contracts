@@ -340,7 +340,7 @@ fn test_order_diet_success() {
         &Some(1500u32),
         &Some(1800u32),
         &Some(String::from_str(&env, "No added sugar")),
-    );
+    ).unwrap();
 
     assert_eq!(order_id, 1);
 }
@@ -358,7 +358,7 @@ fn test_order_diet_no_optional_fields() {
         &None,
         &None,
         &None,
-    );
+    ).unwrap();
 
     assert_eq!(order_id, 1);
 }
@@ -376,7 +376,7 @@ fn test_order_diet_increments_ids() {
         &None,
         &None,
         &None,
-    );
+    ).unwrap();
 
     let id2 = client.order_therapeutic_diet(
         &patient,
@@ -386,7 +386,7 @@ fn test_order_diet_increments_ids() {
         &None,
         &None,
         &None,
-    );
+    ).unwrap();
 
     assert_eq!(id1, 1);
     assert_eq!(id2, 2);
@@ -405,7 +405,7 @@ fn test_get_diet_order_stored_correctly() {
         &Some(2000u32),
         &Some(2200u32),
         &Some(String::from_str(&env, "Low potassium")),
-    );
+    ).unwrap();
 
     let order = client.get_diet_order(&order_id);
     assert_eq!(order.order_id, order_id);
@@ -984,7 +984,7 @@ fn test_full_nutrition_care_workflow() {
         &None,
         &Some(1800u32),
         &None,
-    );
+    ).unwrap();
     assert_eq!(order_id, 1);
 
     // Step 6: Document intervention
