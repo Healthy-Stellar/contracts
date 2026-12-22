@@ -105,6 +105,7 @@ impl ReferralContract {
         env.storage()
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Referral(referral_id));
 
         // Emit events for extended data that is not stored in the state struct to save space
         env.events().publish(
@@ -125,6 +126,7 @@ impl ReferralContract {
         validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -145,6 +147,7 @@ impl ReferralContract {
         env.storage()
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Referral(referral_id));
         env.events().publish(
             (Symbol::new(&env, "referral_accepted"), referral_id),
             estimated_appointment_date,
@@ -167,6 +170,7 @@ impl ReferralContract {
         }
         receiving_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -186,6 +190,7 @@ impl ReferralContract {
         env.storage()
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Referral(referral_id));
         env.events().publish(
             (Symbol::new(&env, "referral_declined"), referral_id),
             (decline_reason, suggest_alternative),
@@ -229,6 +234,7 @@ impl ReferralContract {
         validate_nonzero_address(&provider_id).map_err(|_| Error::InvalidAddress)?;
         provider_id.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -285,6 +291,7 @@ impl ReferralContract {
         env.storage()
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Referral(referral_id));
         env.events().publish(
             (Symbol::new(&env, "referral_status_updated"), referral_id),
             (status, status_note),
@@ -304,6 +311,7 @@ impl ReferralContract {
         validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let mut referral: Referral = env
             .storage()
             .persistent()
@@ -328,6 +336,7 @@ impl ReferralContract {
         env.storage()
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Referral(referral_id));
         env.events().publish(
             (Symbol::new(&env, "referral_completed"), referral_id),
             (
@@ -350,6 +359,7 @@ impl ReferralContract {
         validate_nonzero_address(&from_provider).map_err(|_| Error::InvalidAddress)?;
         from_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let referral: Referral = env
             .storage()
             .persistent()
@@ -379,6 +389,7 @@ impl ReferralContract {
         validate_nonzero_address(&requesting_provider).map_err(|_| Error::InvalidAddress)?;
         requesting_provider.require_auth();
 
+        ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
         let referral: Referral = env
             .storage()
             .persistent()

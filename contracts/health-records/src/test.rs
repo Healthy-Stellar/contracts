@@ -1517,4 +1517,46 @@ mod consent_scope_tests {
         assert_eq!(analytics_res.len(), 1);
         assert_eq!(analytics_res.get(0).unwrap(), id1);
     }
+
+    /// Issue #1207: persistent clinical records and their patient index pages must
+    /// survive past the default persistent TTL because writes extend the TTL.
+    #[test]
+    fn test_persistent_record_and_index_survive_past_default_ttl() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, patient, provider) = setup(&env);
+        let admin = client.get_admin();
+
+        client.grant_consent(&patient, &provider, &full_scope(), &1u64);
+
+        let category = RecordCategory::Lab;
+        let reference = encrypted_ref(&env, 30);
+        let rdesc = Some(String::from_str(&env, "TTL SURVIVAL LAB"));
+        let pol = policy(&env);
+
+        let record_id = client.create_record(
+            &patient,
+            &provider,
+            &reference,
+            &category,
+            &rdesc,
+            &pol,
+            &1u64,
+        );
+
+        // Advance well past the network minimum persistent TTL.
+        env.ledger().with_mut(|l| {
+            l.sequence_number += 1_000_000;
+        });
+
+        // The record itself must still be readable.
+        let record = client.get_record(&patient, &record_id);
+        assert_eq!(record.record_id, record_id);
+        assert_eq!(record.record_description, rdesc);
+
+        // The per-patient index page must still be readable too.
+        let page = client.get_records_by_category(&admin, &category, &0u32);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page.get(0).unwrap(), record_id);
+    }
 }
