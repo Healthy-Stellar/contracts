@@ -223,3 +223,103 @@ pub fn save_care_team(env: &Env, care_plan_id: u64, team: &Vec<CareTeamMember>) 
     env.storage().persistent().set(&key, team);
     ttl_config::extend_critical_ttl(env, &key);
 }
+
+// -----------------------------------------------------------------------
+// Deregistration helpers
+// -----------------------------------------------------------------------
+
+pub fn is_deregistering(env: &Env, patient_id: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Deregistering(patient_id.clone()))
+        .unwrap_or(false)
+}
+
+pub fn set_deregistering(env: &Env, patient_id: &Address) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::Deregistering(patient_id.clone()), &true);
+}
+
+pub fn clear_deregistering(env: &Env, patient_id: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Deregistering(patient_id.clone()));
+}
+
+pub fn load_patient_plans(env: &Env, patient_id: &Address) -> Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PatientPlans(patient_id.clone()))
+        .unwrap_or(Vec::new(env))
+}
+
+pub fn save_patient_plans(env: &Env, patient_id: &Address, ids: &Vec<u64>) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::PatientPlans(patient_id.clone()), ids);
+}
+
+pub fn remove_patient_plans(env: &Env, patient_id: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PatientPlans(patient_id.clone()));
+}
+
+pub fn remove_goal(env: &Env, goal_id: u64) {
+    env.storage().persistent().remove(&DataKey::Goal(goal_id));
+}
+
+pub fn remove_intervention(env: &Env, intervention_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Intervention(intervention_id));
+}
+
+pub fn remove_barrier(env: &Env, barrier_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Barrier(barrier_id));
+}
+
+pub fn remove_review(env: &Env, review_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Review(review_id));
+}
+
+pub fn remove_care_plan(env: &Env, care_plan_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::CarePlan(care_plan_id));
+}
+
+pub fn remove_plan_goals(env: &Env, care_plan_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PlanGoals(care_plan_id));
+}
+
+pub fn remove_plan_interventions(env: &Env, care_plan_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PlanInterventions(care_plan_id));
+}
+
+pub fn remove_plan_barriers(env: &Env, care_plan_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PlanBarriers(care_plan_id));
+}
+
+pub fn remove_plan_reviews(env: &Env, care_plan_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PlanReviews(care_plan_id));
+}
+
+pub fn remove_care_team(env: &Env, care_plan_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PlanCareTeam(care_plan_id));
+}

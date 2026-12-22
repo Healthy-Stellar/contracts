@@ -156,6 +156,41 @@ fn has_active_badge_tracks_active_index() {
 }
 
 #[test]
+fn removing_badge_type_invalidates_existing_badges() {
+    let (env, client, admin) = setup();
+    let student = Address::generate(&env);
+    let id = client.mint(&admin, &student, &s(&env, "completion"), &s(&env, "A"), &s(&env, "u"));
+
+    assert!(client.is_valid(&id));
+    assert!(client.has_active_badge(&student, &s(&env, "completion")));
+
+    client.remove_badge_type(&admin, &s(&env, "completion"));
+
+    assert!(!client.is_valid(&id));
+    assert!(!client.has_active_badge(&student, &s(&env, "completion")));
+}
+
+#[test]
+fn expired_badge_is_invalid() {
+    let (env, client, admin) = setup();
+    let student = Address::generate(&env);
+    let now = env.ledger().timestamp();
+    let id = client.mint(
+        &admin, &student,
+        &s(&env, "completion"), &s(&env, "A"), &s(&env, "u"),
+        &Some(now + 100),
+    );
+
+    assert!(client.is_valid(&id));
+    assert!(client.has_active_badge(&student, &s(&env, "completion")));
+
+    env.ledger().set_timestamp(now + 101);
+
+    assert!(!client.is_valid(&id));
+    assert!(!client.has_active_badge(&student, &s(&env, "completion")));
+}
+
+#[test]
 fn mint_event_includes_badge_type() {
     let (env, client, admin) = setup();
     let student = Address::generate(&env);
