@@ -291,6 +291,7 @@ impl ImagingRadiology {
         env.storage()
             .persistent()
             .set(&DataKey::ImagingOrder(order_id), &order);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ImagingOrder(order_id));
 
         Self::index_order(&env, &patient_id, &provider_id, order_id);
 
@@ -326,6 +327,7 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::ImagingOrder(order_id))
             .ok_or(Error::OrderNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ImagingOrder(order_id));
 
         if order.status != Symbol::new(&env, "ORDERED") {
             return Err(Error::InvalidStatus);
@@ -353,11 +355,13 @@ impl ImagingRadiology {
         env.storage()
             .persistent()
             .set(&DataKey::ImagingSchedule(order_id), &schedule);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ImagingSchedule(order_id));
 
         order.status = Symbol::new(&env, "SCHEDULED");
         env.storage()
             .persistent()
             .set(&DataKey::ImagingOrder(order_id), &order);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ImagingOrder(order_id));
 
         ImagingScheduled {
             version: 1,
@@ -391,6 +395,7 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::ImagingOrder(order_id))
             .ok_or(Error::OrderNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ImagingOrder(order_id));
 
         if order.status != Symbol::new(&env, "SCHEDULED")
             && order.status != Symbol::new(&env, "IN_PROGRESS")
@@ -421,11 +426,13 @@ impl ImagingRadiology {
         env.storage()
             .persistent()
             .set(&DataKey::DicomImages(order_id), &images);
+        ttl_config::extend_critical_ttl(&env, &DataKey::DicomImages(order_id));
 
         order.status = Symbol::new(&env, "IN_PROGRESS");
         env.storage()
             .persistent()
             .set(&DataKey::ImagingOrder(order_id), &order);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ImagingOrder(order_id));
 
         ImagesUploaded {
             version: 1,
@@ -459,6 +466,7 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::ImagingOrder(order_id))
             .ok_or(Error::OrderNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ImagingOrder(order_id));
 
         if order.status != Symbol::new(&env, "IN_PROGRESS") {
             return Err(Error::InvalidStatus);
@@ -482,6 +490,7 @@ impl ImagingRadiology {
         env.storage()
             .persistent()
             .set(&DataKey::PreliminaryReport(order_id), &report);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PreliminaryReport(order_id));
 
         PreliminaryReportSubmitted {
             version: 1,
@@ -515,6 +524,7 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::ImagingOrder(order_id))
             .ok_or(Error::OrderNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ImagingOrder(order_id));
 
         if order.status != Symbol::new(&env, "IN_PROGRESS") {
             return Err(Error::InvalidStatus);
@@ -538,11 +548,13 @@ impl ImagingRadiology {
         env.storage()
             .persistent()
             .set(&DataKey::FinalReport(order_id), &report);
+        ttl_config::extend_critical_ttl(&env, &DataKey::FinalReport(order_id));
 
         order.status = Symbol::new(&env, "COMPLETED");
         env.storage()
             .persistent()
             .set(&DataKey::ImagingOrder(order_id), &order);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ImagingOrder(order_id));
 
         FinalReportSubmitted {
             version: 1,
@@ -603,10 +615,12 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::OrderCounter)
             .unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::OrderCounter);
         let next = current + 1;
         env.storage()
             .persistent()
             .set(&DataKey::OrderCounter, &next);
+        ttl_config::extend_critical_ttl(&env, &DataKey::OrderCounter);
         next
     }
 
@@ -617,22 +631,36 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::PatientOrdersTotal(patient.clone()))
             .unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(
+            env,
+            &DataKey::PatientOrdersTotal(patient.clone()),
+        );
         let p_page = p_total / MAX_PAGE_SIZE;
         let mut p_vec: Vec<u64> = env
             .storage()
             .persistent()
             .get(&DataKey::PatientOrdersPage(patient.clone(), p_page))
             .unwrap_or(Vec::new(env));
+        ttl_config::extend_critical_ttl_if_exists(
+            env,
+            &DataKey::PatientOrdersPage(patient.clone(), p_page),
+        );
         p_vec.push_back(order_id);
         env.storage()
             .persistent()
             .set(&DataKey::PatientOrdersPage(patient.clone(), p_page), &p_vec);
+        ttl_config::extend_critical_ttl(
+            env,
+            &DataKey::PatientOrdersPage(patient.clone(), p_page),
+        );
         env.storage()
             .persistent()
             .set(&DataKey::PatientOrdersHead(patient.clone()), &p_page);
+        ttl_config::extend_critical_ttl(env, &DataKey::PatientOrdersHead(patient.clone()));
         env.storage()
             .persistent()
             .set(&DataKey::PatientOrdersTotal(patient.clone()), &(p_total + 1));
+        ttl_config::extend_critical_ttl(env, &DataKey::PatientOrdersTotal(patient.clone()));
 
         // Provider index
         let pr_total: u32 = env
@@ -640,21 +668,35 @@ impl ImagingRadiology {
             .persistent()
             .get(&DataKey::ProviderOrdersTotal(provider.clone()))
             .unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(
+            env,
+            &DataKey::ProviderOrdersTotal(provider.clone()),
+        );
         let pr_page = pr_total / MAX_PAGE_SIZE;
         let mut pr_vec: Vec<u64> = env
             .storage()
             .persistent()
             .get(&DataKey::ProviderOrdersPage(provider.clone(), pr_page))
             .unwrap_or(Vec::new(env));
+        ttl_config::extend_critical_ttl_if_exists(
+            env,
+            &DataKey::ProviderOrdersPage(provider.clone(), pr_page),
+        );
         pr_vec.push_back(order_id);
         env.storage()
             .persistent()
             .set(&DataKey::ProviderOrdersPage(provider.clone(), pr_page), &pr_vec);
+        ttl_config::extend_critical_ttl(
+            env,
+            &DataKey::ProviderOrdersPage(provider.clone(), pr_page),
+        );
         env.storage()
             .persistent()
             .set(&DataKey::ProviderOrdersHead(provider.clone()), &pr_page);
+        ttl_config::extend_critical_ttl(env, &DataKey::ProviderOrdersHead(provider.clone()));
         env.storage()
             .persistent()
             .set(&DataKey::ProviderOrdersTotal(provider.clone()), &(pr_total + 1));
+        ttl_config::extend_critical_ttl(env, &DataKey::ProviderOrdersTotal(provider.clone()));
     }
 }

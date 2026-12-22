@@ -116,6 +116,9 @@ pub struct Appointment {
     pub is_completed: bool,
 }
 
+/// Maximum number of radiographs that can be indexed per patient.
+pub const MAX_RADIOGRAPHS_PER_PATIENT: u32 = 64;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Radiograph {
@@ -123,10 +126,10 @@ pub struct Radiograph {
     pub dentist_id: Address,
     pub radiograph_type: Symbol,
     pub taken_date: u64,
-    pub teeth_included: Vec<String>,
-    pub findings: Vec<String>,
-    /// Content hash / CID of the image, validated by the shared CID validator.
-    pub image_cid: BytesN<32>,
+    /// Content hashes / CIDs of the images, each validated by the shared CID validator.
+    pub image_cids: Vec<String>,
+    /// Hash of the radiograph findings.
+    pub findings_hash: BytesN<32>,
 }
 
 #[contracttype]
@@ -218,4 +221,8 @@ pub enum Error {
     InvalidNotationSystem = 6,
     /// tooth_number is not valid for the chart's notation system
     InvalidToothNumber = 7,
+    /// image CID is not a valid content identifier
+    InvalidCid = 8,
+    /// per-patient radiograph index is full
+    IndexFull = 9,
 }

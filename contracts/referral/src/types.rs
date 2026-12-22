@@ -39,6 +39,7 @@ pub struct Referral {
     pub created_at: u64,
     pub accepted_at: Option<u64>,
     pub completed_at: Option<u64>,
+    pub consultation_summary_hash: Option<BytesN<32>>,
 }
 
 #[contracttype]
@@ -48,4 +49,8 @@ pub enum DataKey {
     ReferralCount,
     ProviderRegistry,
     Admin,
+    ProviderReferralIndex(Address, u32),
+    ProviderReferralIndexHead(Address),
+    PatientReferralIndex(Address, u32),
+    PatientReferralIndexHead(Address),
 }
