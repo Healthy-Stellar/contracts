@@ -68,14 +68,10 @@ pub const AGG_WINDOW_SECONDS: u64 = 86400;  // 24-hour aggregate buckets
 pub const PAGE_SIZE: u32 = 50;
 /// Minimum seconds between repeated alerts for the same patient+vital_type.
 pub const ALERT_COOLDOWN_SECONDS: u64 = 300; // 5 minutes
-/// Maximum number of alerts retained per (patient, vital_type) ring buffer.
-pub const MAX_ALERTS_PER_VITAL: u64 = 100;
-/// Maximum acceptable clock skew into the future for a caller-supplied
-/// `measurement_time`. Readings further ahead of the ledger clock are rejected.
-pub const MAX_CLOCK_SKEW: u64 = 3600; // 1 hour
-/// Maximum acceptable backfill into the past for a caller-supplied
-/// `measurement_time`. Readings further behind the ledger clock are rejected.
-pub const MAX_BACKFILL: u64 = 604800; // 7 days
+/// #1121: number of ring-buffered alert slots per (patient, vital_type).
+/// Alerts are stored at `seq % MAX_ALERTS_PER_VITAL`, so older alerts are
+/// overwritten once this many have been written.
+pub const MAX_ALERTS_PER_VITAL: u32 = 32;
 /// Number of window indices stored per per-day index page.
 /// Bounds the size of each `WindowPage` entry so write cost stays constant
 /// regardless of how many windows a patient has accumulated.
@@ -274,5 +270,3 @@ pub struct VitalReading {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceReading {
     pub reading_time: u64,
-    pub values: VitalSigns, // Can contain the required vital metric(s)
-}
