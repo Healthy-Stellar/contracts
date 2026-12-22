@@ -5000,3 +5000,113 @@ fn test_merkle_odd_nodes_promoted_without_collision() {
 
     assert_ne!(root3, root4, "[a,b,c] and [a,b,c,c] must have distinct roots");
 }
+
+// ── #1214: validate_export_ticket must verify the stored ticket record ───────
+
+fn setup_for_export_ticket(
+    env: &Env,
+) -> (MedicalRegistryClient<'_>, Address, Address, Address) {
+    let contract_id = env.register(MedicalRegistry, ());
+    let client = MedicalRegistryClient::new(env, &contract_id);
+    let admin = Address::generate(env);
+    let treasury = Address::generate(env);
+    let fee_token = Address::generate(env);
+    let patient = Address::generate(env);
+    let requester = Address::generate(env);
+
+    env.mock_all_auths();
+    client.initialize(&admin, &treasury, &fee_token);
+    client.register_patient(
+        &patient,
+        &String::from_str(env, "Export Patient"),
+        &631152000u64,
+        &encrypted_ref(env, 1),
+        &policy(env),
+    );
+
+    (client, admin, patient, requester)
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_forged_ticket() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let forged = ExportTicket {
+        nonce: String::from_str(&env, "never-issued-nonce"),
+        patient: patient.clone(),
+        requester: requester.clone(),
+        issued_at: env.ledger().timestamp(),
+        expires_at: env.ledger().timestamp() + 1_000,
+    };
+
+    assert!(!client.validate_export_ticket(&forged));
+}
+
+#[test]
+fn test_validate_export_ticket_accepts_issued_ticket_once() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    assert!(client.validate_export_ticket(&ticket));
+    // Replay of the same ticket must be rejected.
+    assert!(!client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_expired_ticket() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    env.ledger().set_timestamp(ticket.expires_at + 1);
+
+    assert!(!client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_mutated_patient() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+    let other_patient = Address::generate(&env);
+
+    let mut mutated = ticket.clone();
+    mutated.patient = other_patient;
+
+    assert!(!client.validate_export_ticket(&mutated));
+    // The original ticket must still be usable after a failed mutation attempt.
+    assert!(client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_mutated_issued_at() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    let mut mutated = ticket.clone();
+    mutated.issued_at = ticket.issued_at + 1;
+
+    assert!(!client.validate_export_ticket(&mutated));
+    assert!(client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_mutated_expires_at() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    let mut mutated = ticket.clone();
+    mutated.expires_at = ticket.expires_at + 1;
+
+    assert!(!client.validate_export_ticket(&mutated));
+    assert!(client.validate_export_ticket(&ticket));
+}

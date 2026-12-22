@@ -34,10 +34,11 @@ impl PatientVitalsContract {
         // MonitoringParameters for this patient, or a registered monitoring device.
         let is_patient = recorder == patient_id;
         let is_provider = Self::is_authorized_provider(&env, &patient_id, &recorder);
-        let is_device = env
-            .storage()
-            .persistent()
-            .has(&DataKey::DeviceAddress(patient_id.clone(), recorder.clone()));
+        let device_addr_key = DataKey::DeviceAddress(patient_id.clone(), recorder.clone());
+        let is_device = env.storage().persistent().has(&device_addr_key);
+        if is_device {
+            ttl_config::extend_operational_ttl(&env, &device_addr_key);
+        }
 
         if !is_patient && !is_provider && !is_device {
             return Err(Error::Unauthorized);
@@ -91,9 +92,10 @@ impl PatientVitalsContract {
             .unwrap_or(Vec::new(env));
         raw_bucket.push_back(reading);
         env.storage().persistent().set(&raw_key, &raw_bucket);
-        env.storage()
-            .persistent()
-            .set(&DataKey::LatestRawWindow(patient_id.clone()), &raw_idx);
+        ttl_config::extend_critical_ttl(env, &raw_key);
+        let latest_key = DataKey::LatestRawWindow(patient_id.clone());
+        env.storage().persistent().set(&latest_key, &raw_idx);
+        ttl_config::extend_critical_ttl(env, &latest_key);
 
         // Roll up into daily aggregate
         let agg_idx = measurement_time / AGG_WINDOW_SECONDS;
@@ -133,12 +135,14 @@ impl PatientVitalsContract {
         }
 
         env.storage().persistent().set(&win_key, &win_index);
+        ttl_config::extend_critical_ttl(env, &win_key);
 
         // Deterministic stable reading ID per patient without unbounded VitalsHistory
         let counter_key = DataKey::ReadingCounter(patient_id.clone());
         let count: u64 = env.storage().persistent().get(&counter_key).unwrap_or(0);
         let reading_id = count + 1;
         env.storage().persistent().set(&counter_key, &reading_id);
+        ttl_config::extend_critical_ttl(env, &counter_key);
 
         env.events().publish(
             (symbol_short!("vital_rec"), patient_id.clone()),
@@ -178,6 +182,7 @@ impl PatientVitalsContract {
         };
 
         env.storage().persistent().set(&key, &params);
+        ttl_config::extend_operational_ttl(&env, &key);
         Ok(())
     }
 
@@ -200,11 +205,12 @@ impl PatientVitalsContract {
             calibration_date,
         };
         env.storage().persistent().set(&key, &reg);
+        ttl_config::extend_operational_ttl(&env, &key);
 
         // Record the reverse mapping so trigger_vital_alert can verify a device address.
-        env.storage()
-            .persistent()
-            .set(&DataKey::DeviceAddress(patient_id, device_address), &true);
+        let addr_key = DataKey::DeviceAddress(patient_id, device_address);
+        env.storage().persistent().set(&addr_key, &true);
+        ttl_config::extend_operational_ttl(&env, &addr_key);
 
         Ok(())
     }
@@ -222,15 +228,15 @@ impl PatientVitalsContract {
         if !env.storage().persistent().has(&device_key) {
             return Err(Error::NotFound); // Device not registered
         }
+        ttl_config::extend_operational_ttl(&env, &device_key);
 
         // Authorization: require auth from either the device or the patient
         // Primary path: registered device submits on its own authority
-        let is_device = env
-            .storage()
-            .persistent()
-            .has(&DataKey::DeviceAddress(patient_id.clone(), device_address.clone()));
+        let device_addr_key = DataKey::DeviceAddress(patient_id.clone(), device_address.clone());
+        let is_device = env.storage().persistent().has(&device_addr_key);
 
         if is_device {
+            ttl_config::extend_operational_ttl(&env, &device_addr_key);
             device_address.require_auth();
         } else {
             // Fallback: patient can submit readings on device's behalf
@@ -285,23 +291,25 @@ impl PatientVitalsContract {
         // address converted to a canonical String — devices register themselves under
         // their own address string via register_monitoring_device.
         let is_patient = caller == patient_id;
+        let params_key = DataKey::MonitoringParams(patient_id.clone(), vital_type.clone());
         let is_provider = env
             .storage()
             .persistent()
-            .get::<_, MonitoringParameters>(&DataKey::MonitoringParams(
-                patient_id.clone(),
-                vital_type.clone(),
-            ))
-            .map(|p| p.provider_id == caller)
+            .get::<_, MonitoringParameters>(&params_key)
+            .map(|p| {
+                ttl_config::extend_operational_ttl(&env, &params_key);
+                p.provider_id == caller
+            })
             .unwrap_or(false);
 
         // Check device registration: use the DeviceAddress reverse-mapping written by
         // register_monitoring_device to verify that caller is a registered device
         // for this patient.
-        let is_device = env
-            .storage()
-            .persistent()
-            .has(&DataKey::DeviceAddress(patient_id.clone(), caller.clone()));
+        let caller_device_key = DataKey::DeviceAddress(patient_id.clone(), caller.clone());
+        let is_device = env.storage().persistent().has(&caller_device_key);
+        if is_device {
+            ttl_config::extend_operational_ttl(&env, &caller_device_key);
+        }
 
         if !is_patient && !is_provider && !is_device {
             return Err(Error::Unauthorized);
@@ -318,6 +326,7 @@ impl PatientVitalsContract {
         // Same cooldown as the automatic threshold path.
         let cooldown_key = DataKey::LastAlertTime(patient_id.clone(), vital_type.clone());
         if let Some(last_alert) = env.storage().persistent().get::<_, u64>(&cooldown_key) {
+            ttl_config::extend_operational_ttl(&env, &cooldown_key);
             if alert_time < last_alert.saturating_add(ALERT_COOLDOWN_SECONDS) {
                 return Err(Error::AlertCooldown);
             }
@@ -325,6 +334,7 @@ impl PatientVitalsContract {
 
         let seq = Self::store_alert(&env, &patient_id, &vital_type, value, severity, alert_time);
         env.storage().persistent().set(&cooldown_key, &alert_time);
+        ttl_config::extend_operational_ttl(&env, &cooldown_key);
 
         env.events().publish(
             (symbol_short!("man_alert"), patient_id, vital_type),
@@ -360,8 +370,9 @@ impl PatientVitalsContract {
         let seq_key = DataKey::AlertSeq(patient_id.clone(), vital_type.clone());
         let seq: u64 = env.storage().persistent().get(&seq_key).unwrap_or(0);
         let slot = (seq % MAX_ALERTS_PER_VITAL as u64) as u32;
+        let alert_key = DataKey::Alert(patient_id.clone(), vital_type.clone(), slot);
         env.storage().persistent().set(
-            &DataKey::Alert(patient_id.clone(), vital_type.clone(), slot),
+            &alert_key,
             &VitalAlert {
                 seq,
                 value,
@@ -369,7 +380,9 @@ impl PatientVitalsContract {
                 alert_time,
             },
         );
+        ttl_config::extend_operational_ttl(env, &alert_key);
         env.storage().persistent().set(&seq_key, &(seq + 1));
+        ttl_config::extend_operational_ttl(env, &seq_key);
         seq
     }
 
@@ -398,6 +411,7 @@ impl PatientVitalsContract {
             .persistent()
             .get::<_, WindowIndex>(&win_key)
         {
+            ttl_config::extend_critical_ttl(&env, &win_key);
             for i in 0..win_index.raw_indices.len() {
                 if let Some(idx) = win_index.raw_indices.get(i) {
                     let win_start = idx * RAW_WINDOW_SECONDS;
@@ -409,6 +423,7 @@ impl PatientVitalsContract {
                             .persistent()
                             .get::<_, Vec<VitalReading>>(&raw_key)
                         {
+                            ttl_config::extend_critical_ttl(&env, &raw_key);
                             for record in bucket.iter() {
                                 if record.measurement_time >= start_date && record.measurement_time <= end_date {
                                     trends.push_back(record);
@@ -460,6 +475,7 @@ impl PatientVitalsContract {
             .persistent()
             .get::<_, WindowIndex>(&win_key)
         {
+            ttl_config::extend_critical_ttl(&env, &win_key);
             for i in 0..win_index.raw_indices.len() {
                 if let Some(idx) = win_index.raw_indices.get(i) {
                     let win_end = (idx + 1) * RAW_WINDOW_SECONDS;
@@ -470,6 +486,7 @@ impl PatientVitalsContract {
                             .persistent()
                             .get::<_, Vec<VitalReading>>(&raw_key)
                         {
+                            ttl_config::extend_critical_ttl(&env, &raw_key);
                             for record in bucket.iter() {
                                 if record.measurement_time >= period {
                                     if let Some(val) = Self::extract_vital_value(&env, &record.vitals, &vital_type) {
@@ -547,6 +564,7 @@ impl PatientVitalsContract {
                 .persistent()
                 .get::<_, MonitoringParameters>(&key)
             {
+                ttl_config::extend_operational_ttl(env, &key);
                 if &params.provider_id == provider {
                     return true;
                 }
@@ -567,7 +585,10 @@ impl PatientVitalsContract {
             let params: Option<MonitoringParameters> =
                 env.storage().persistent().get(&params_key);
             let params = match params {
-                Some(p) => p,
+                Some(p) => {
+                    ttl_config::extend_operational_ttl(env, &params_key);
+                    p
+                }
                 None => continue,
             };
 
@@ -593,6 +614,9 @@ impl PatientVitalsContract {
                 .persistent()
                 .get(&cooldown_key)
                 .unwrap_or(0);
+            if last_alert > 0 {
+                ttl_config::extend_operational_ttl(env, &cooldown_key);
+            }
 
             if now < last_alert.saturating_add(ALERT_COOLDOWN_SECONDS) {
                 continue; // still within cooldown window
@@ -690,6 +714,7 @@ impl PatientVitalsContract {
         Self::merge_u32_stat(&mut agg.min_systolic, &mut agg.max_systolic, &mut agg.avg_systolic, v.blood_pressure_systolic, agg.count);
         Self::merge_u32_stat(&mut agg.min_oxygen_sat, &mut agg.max_oxygen_sat, &mut agg.avg_oxygen_sat, v.oxygen_saturation, agg.count);
         env.storage().persistent().set(&key, &agg);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 
     fn merge_u32_stat(min: &mut Option<u32>, max: &mut Option<u32>, avg: &mut Option<u32>, val: Option<u32>, count: u32) {
@@ -720,6 +745,7 @@ impl PatientVitalsContract {
         }
 
         let key = DataKey::RawWindow(patient_id, window_idx);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let all: Vec<VitalReading> = env
             .storage()
             .persistent()
@@ -778,6 +804,7 @@ impl PatientVitalsContract {
             let idx = from_agg_idx + i as u64;
             let key = DataKey::AggWindow(patient_id.clone(), idx);
             if let Some(agg) = env.storage().persistent().get::<_, VitalsAggregate>(&key) {
+                ttl_config::extend_critical_ttl(&env, &key);
                 aggregates.push_back(agg);
             }
         }
@@ -802,21 +829,21 @@ impl PatientVitalsContract {
             return Err(Error::Unauthorized);
         }
 
+        let seq_key = DataKey::AlertSeq(patient_id.clone(), vital_type.clone());
+        ttl_config::extend_operational_ttl_if_exists(&env, &seq_key);
         let seq: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::AlertSeq(patient_id.clone(), vital_type.clone()))
+            .get(&seq_key)
             .unwrap_or(0);
         let cap = MAX_ALERTS_PER_VITAL as u64;
         let start = seq.saturating_sub(cap);
         let mut alerts: Vec<VitalAlert> = Vec::new(&env);
         for s in start..seq {
             let slot = (s % cap) as u32;
-            if let Some(a) = env.storage().persistent().get::<_, VitalAlert>(&DataKey::Alert(
-                patient_id.clone(),
-                vital_type.clone(),
-                slot,
-            )) {
+            let alert_key = DataKey::Alert(patient_id.clone(), vital_type.clone(), slot);
+            if let Some(a) = env.storage().persistent().get::<_, VitalAlert>(&alert_key) {
+                ttl_config::extend_operational_ttl(&env, &alert_key);
                 alerts.push_back(a);
             }
         }
@@ -857,6 +884,7 @@ impl PatientVitalsContract {
             .persistent()
             .get::<_, WindowIndex>(&win_key)
         {
+            ttl_config::extend_critical_ttl(&env, &win_key);
             for i in 0..win_index.raw_indices.len() {
                 if let Some(idx) = win_index.raw_indices.get(i) {
                     env.storage()

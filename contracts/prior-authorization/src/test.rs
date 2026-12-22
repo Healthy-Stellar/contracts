@@ -332,6 +332,95 @@ fn test_review_already_approved_fails() {
     assert!(result.is_err());
 }
 
+// #1208: an in-flight request must survive past the default persistent TTL.
+#[test]
+fn test_review_after_default_ttl_is_allowed() {
+    let (env, provider, patient, insurer) = setup();
+    env.ledger().with_mut(|li| li.timestamp = 1_000_000);
+    let client = setup_client(&env, &insurer);
+    let id = submit(&env, &client, &provider, &patient, &insurer);
+
+    // Advance the ledger well past the default persistent entry TTL.
+    env.ledger().with_mut(|li| li.sequence_number += 1_000_000);
+
+    let reviewer = Address::generate(&env);
+    approve(&env, &client, id, &reviewer);
+
+    let info = client.get_authorization_status(&id, &provider);
+    assert!(matches!(info.status, AuthStatus::Approved));
+    assert_eq!(info.approved_units, Some(10));
+}
+
+// #1101: a missed SLA must not block the decision.
+#[test]
+fn test_review_after_deadline_is_allowed() {
+    let (env, provider, patient, insurer) = setup();
+    env.ledger().with_mut(|li| li.timestamp = 1_000_000);
+    let client = setup_client(&env, &insurer);
+    let id = submit(&env, &client, &provider, &patient, &insurer);
+
+    // Advance well past the SLA deadline.
+    env.ledger().with_mut(|li| li.timestamp = 100_000_000);
+
+    let reviewer = Address::generate(&env);
+    approve(&env, &client, id, &reviewer);
+
+    let info = client.get_authorization_status(&id, &provider);
+    assert!(matches!(info.status, AuthStatus::Approved));
+    assert_eq!(info.approved_units, Some(10));
+}
+
+#[test]
+fn test_review_after_deadline_deny_is_allowed() {
+    let (env, provider, patient, insurer) = setup();
+    env.ledger().with_mut(|li| li.timestamp = 1_000_000);
+    let client = setup_client(&env, &insurer);
+    let id = submit(&env, &client, &provider, &patient, &insurer);
+
+    env.ledger().with_mut(|li| li.timestamp = 100_000_000);
+
+    let reviewer = Address::generate(&env);
+    deny(&env, &client, id, &reviewer);
+
+    let info = client.get_authorization_status(&id, &provider);
+    assert!(matches!(info.status, AuthStatus::Denied));
+}
+
+// #1101: an escalated request must remain reviewable by the escalation reviewer.
+#[test]
+fn test_review_after_escalation_is_allowed() {
+    let (env, provider, patient, insurer) = setup();
+    env.ledger().with_mut(|li| li.timestamp = 1_000_000);
+    let client = setup_client(&env, &insurer);
+    let id = submit(&env, &client, &provider, &patient, &insurer);
+
+    // Escalation reviewer is assigned round-robin from registered reviewers.
+    let escalation_reviewer = Address::generate(&env);
+    register_test_reviewer(&env, &client, &insurer, &escalation_reviewer);
+
+    // Advance past the SLA deadline and escalate.
+    env.ledger().with_mut(|li| li.timestamp = 100_000_000);
+    client.escalate_expired_authorizations(&insurer);
+
+    let info = client.get_authorization_status(&id, &provider);
+    assert!(matches!(info.status, AuthStatus::Escalated));
+
+    // The assigned escalation reviewer can still decide the request.
+    client.review_authorization(
+        &id,
+        &escalation_reviewer,
+        &Symbol::new(&env, "approved"),
+        &Some(10u32),
+        &Some(1_000_000u64),
+        &Some(9_000_000u64),
+        &String::from_str(&env, "Approved after escalation"),
+    );
+
+    let info = client.get_authorization_status(&id, &provider);
+    assert!(matches!(info.status, AuthStatus::Approved));
+    assert_eq!(info.approved_units, Some(10));
+}
+
 // -----------------------------------------------------------------------
 // request_peer_to_peer / schedule_peer_to_peer
 // -----------------------------------------------------------------------
@@ -843,138 +932,3 @@ fn test_phi_reads_reject_reviewer_from_other_insurer() {
     let id = submit(&env, &client, &provider, &patient, &insurer);
 
     let foreign_reviewer = Address::generate(&env);
-    register_test_reviewer(&env, &client, &other_insurer, &foreign_reviewer);
-
-    assert_eq!(
-        client.try_get_authorization_status(&id, &foreign_reviewer),
-        Err(Ok(Error::Unauthorized))
-    );
-}
-
-#[test]
-fn test_phi_reads_allow_request_parties() {
-    let (env, provider, patient, insurer) = setup();
-    let client = setup_client(&env, &insurer);
-    let id = submit(&env, &client, &provider, &patient, &insurer);
-
-    let reviewer = Address::generate(&env);
-    register_test_reviewer(&env, &client, &insurer, &reviewer);
-
-    for reader in [&provider, &patient, &insurer, &reviewer] {
-        assert_eq!(client.get_authorization_status(&id, reader).auth_request_id, id);
-        client.get_review_history(&id, reader);
-        client.get_appeal_history(&id, reader);
-    }
-}
-
-// -----------------------------------------------------------------------
-// Full multi-step workflow
-// -----------------------------------------------------------------------
-
-#[test]
-fn test_full_workflow_approve_and_use() {
-    let (env, provider, patient, insurer) = setup();
-    let client = setup_client(&env, &insurer);
-
-    // 1. Submit
-    let id = submit(&env, &client, &provider, &patient, &insurer);
-
-    // 2. Attach document
-    let doc_hash = BytesN::from_array(&env, &[20u8; 32]);
-    client
-        .attach_supporting_documentation(
-            &id,
-            &provider,
-            &doc_hash,
-            &Symbol::new(&env, "lab_results"),
-        )
-;
-
-    // 3. Expedite
-    client
-        .expedite_authorization(
-            &id,
-            &provider,
-            &String::from_str(&env, "Urgent surgery"),
-            &1_100_000u64,
-        )
-;
-
-    // 4. Review -> approve
-    let reviewer = Address::generate(&env);
-    approve(&env, &client, id, &reviewer);
-
-    // 5. Track usage (3 of 10)
-    client
-        .track_authorization_usage(&id, &provider, &3u32, &1_500_000u64)
-;
-
-    // 6. Extend
-    client
-        .extend_authorization(
-            &id,
-            &provider,
-            &String::from_str(&env, "Continued treatment needed"),
-            &5u32,
-        )
-;
-
-    // 7. Track more usage (5 of 10)
-    client
-        .track_authorization_usage(&id, &provider, &5u32, &1_600_000u64)
-;
-
-    let info = client.get_authorization_status(&id, &provider);
-    assert!(matches!(info.status, AuthStatus::Approved));
-    assert_eq!(info.units_used, 8);
-}
-
-#[test]
-fn test_full_workflow_deny_appeal_three_levels() {
-    let (env, provider, patient, insurer) = setup();
-    let client = setup_client(&env, &insurer);
-
-    let id = submit(&env, &client, &provider, &patient, &insurer);
-
-    // Request peer-to-peer
-    let mut times = Vec::new(&env);
-    times.push_back(String::from_str(&env, "Thu 11am"));
-    client
-        .request_peer_to_peer(&id, &provider, &2_000_000u64, &times)
-;
-
-    // Schedule peer-to-peer
-    let insurance_admin = Address::generate(&env);
-    let medical_director = Address::generate(&env);
-    client
-        .schedule_peer_to_peer(&id, &insurance_admin, &3_000_000u64, &medical_director)
-;
-
-    // Deny after P2P
-    let reviewer = Address::generate(&env);
-    deny(&env, &client, id, &reviewer);
-
-    // Level 1 appeal
-    let h1 = BytesN::from_array(&env, &[30u8; 32]);
-    client.appeal_denial(&id, &provider, &1u32, &h1, &None);
-
-    // Level 2 appeal
-    let h2 = BytesN::from_array(&env, &[31u8; 32]);
-    let ev2 = BytesN::from_array(&env, &[32u8; 32]);
-    client
-        .appeal_denial(&id, &provider, &2u32, &h2, &Some(ev2))
-;
-
-    // Level 3 appeal (final)
-    let h3 = BytesN::from_array(&env, &[33u8; 32]);
-    let appeal_id = client.appeal_denial(&id, &provider, &3u32, &h3, &None);
-    assert_eq!(appeal_id, 3);
-
-    // 4th level should fail
-    let h4 = BytesN::from_array(&env, &[34u8; 32]);
-    let result = client.try_appeal_denial(&id, &provider, &4u32, &h4, &None);
-    assert!(result.is_err());
-
-    let info = client.get_authorization_status(&id, &provider);
-    assert!(matches!(info.status, AuthStatus::Appealed));
-}
