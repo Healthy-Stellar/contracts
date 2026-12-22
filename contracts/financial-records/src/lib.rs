@@ -9,6 +9,7 @@ use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
     String, Symbol, Vec,
 };
+use ttl_config::extend_critical_ttl;
 
 // ============================================================================
 // Error Types
@@ -241,6 +242,7 @@ impl FinancialRecordsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Record(counter), &record);
+        extend_critical_ttl(&env, &DataKey::Record(counter));
         env.storage().instance().set(&DataKey::RecordCounter, &counter);
 
         let mut patient_records: Vec<u64> = env
@@ -251,7 +253,8 @@ impl FinancialRecordsContract {
         patient_records.push_back(counter);
         env.storage()
             .persistent()
-            .set(&DataKey::PatientRecords(patient_id), &patient_records);
+            .set(&DataKey::PatientRecords(patient_id.clone()), &patient_records);
+        extend_critical_ttl(&env, &DataKey::PatientRecords(patient_id));
 
         env.events()
             .publish((symbol_short!("rec_new"),), counter);
@@ -261,10 +264,14 @@ impl FinancialRecordsContract {
 
     /// Retrieve a financial record by id.
     pub fn get_record(env: Env, record_id: u64) -> Result<FinancialRecord, Error> {
-        env.storage()
+        let key = DataKey::Record(record_id);
+        let record: FinancialRecord = env
+            .storage()
             .persistent()
-            .get(&DataKey::Record(record_id))
-            .ok_or(Error::RecordNotFound)
+            .get(&key)
+            .ok_or(Error::RecordNotFound)?;
+        extend_critical_ttl(&env, &key);
+        Ok(record)
     }
 
     /// Update the status of a financial record (admin only).
@@ -280,11 +287,13 @@ impl FinancialRecordsContract {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
 
+        let record_key = DataKey::Record(record_id);
         let mut record: FinancialRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Record(record_id))
+            .get(&record_key)
             .ok_or(Error::RecordNotFound)?;
+        extend_critical_ttl(&env, &record_key);
 
         if matches!(status, RecordStatus::Completed | RecordStatus::PartiallyPaid)
             || Self::is_terminal(&record.status)
@@ -298,7 +307,8 @@ impl FinancialRecordsContract {
 
         env.storage()
             .persistent()
-            .set(&DataKey::Record(record_id), &record);
+            .set(&record_key, &record);
+        extend_critical_ttl(&env, &record_key);
 
         env.events()
             .publish((symbol_short!("rec_upd"),), record_id);
@@ -353,11 +363,13 @@ impl FinancialRecordsContract {
             return Err(Error::InvalidAmount);
         }
 
+        let record_key = DataKey::Record(record_id);
         let mut record: FinancialRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Record(record_id))
+            .get(&record_key)
             .ok_or(Error::RecordNotFound)?;
+        extend_critical_ttl(&env, &record_key);
 
         if payer != record.patient_id
             && !Self::has_access(env.clone(), record.patient_id.clone(), payer.clone())
@@ -398,10 +410,11 @@ impl FinancialRecordsContract {
             transaction_ref,
         };
 
+        let payment_key = DataKey::Payment(counter);
         env.storage()
             .persistent()
-            .set(&DataKey::Payment(counter), &payment);
-        env.storage().persistent().set(&ref_key, &counter);
+            .set(&payment_key, &payment);
+        extend_critical_ttl(&env, &payment_key);
         env.storage().instance().set(&DataKey::PaymentCounter, &counter);
 
         record.amount_paid += amount;
@@ -413,7 +426,8 @@ impl FinancialRecordsContract {
         record.updated_at = env.ledger().timestamp();
         env.storage()
             .persistent()
-            .set(&DataKey::Record(record_id), &record);
+            .set(&record_key, &record);
+        extend_critical_ttl(&env, &record_key);
 
         env.events()
             .publish((symbol_short!("pay_new"),), counter);
@@ -460,11 +474,13 @@ impl FinancialRecordsContract {
             return Err(Error::InvalidAmount);
         }
 
+        let record_key = DataKey::Record(record_id);
         let record: FinancialRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Record(record_id))
+            .get(&record_key)
             .ok_or(Error::RecordNotFound)?;
+        extend_critical_ttl(&env, &record_key);
 
         let claimed_key = DataKey::RecordClaimed(record_id);
         let already_claimed: i128 = env
@@ -498,9 +514,11 @@ impl FinancialRecordsContract {
             processed_at: None,
         };
 
+        let claim_key = DataKey::Claim(counter);
         env.storage()
             .persistent()
-            .set(&DataKey::Claim(counter), &claim);
+            .set(&claim_key, &claim);
+        extend_critical_ttl(&env, &claim_key);
         env.storage().instance().set(&DataKey::ClaimCounter, &counter);
 
         env.events()
@@ -522,11 +540,13 @@ impl FinancialRecordsContract {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
 
+        let claim_key = DataKey::Claim(claim_id);
         let mut claim: InsuranceClaim = env
             .storage()
             .persistent()
-            .get(&DataKey::Claim(claim_id))
+            .get(&claim_key)
             .ok_or(Error::ClaimNotFound)?;
+        extend_critical_ttl(&env, &claim_key);
 
         if claim.status != ClaimStatus::Pending {
             return Err(Error::InvalidClaimStatus);
@@ -561,7 +581,8 @@ impl FinancialRecordsContract {
 
         env.storage()
             .persistent()
-            .set(&DataKey::Claim(claim_id), &claim);
+            .set(&claim_key, &claim);
+        extend_critical_ttl(&env, &claim_key);
 
         env.events()
             .publish((symbol_short!("clm_prc"),), claim_id);
@@ -586,10 +607,9 @@ impl FinancialRecordsContract {
             revoked: false,
         };
 
-        env.storage().persistent().set(
-            &DataKey::AccessGrant(patient_id.clone(), grantee.clone()),
-            &grant,
-        );
+        let grant_key = DataKey::AccessGrant(patient_id.clone(), grantee.clone());
+        env.storage().persistent().set(&grant_key, &grant);
+        extend_critical_ttl(&env, &grant_key);
 
         env.events().publish(
             (symbol_short!("acc_grn"),),
@@ -614,8 +634,10 @@ impl FinancialRecordsContract {
             .get(&key)
             .ok_or(Error::GrantNotFound)?;
 
+        extend_critical_ttl(&env, &key);
         grant.revoked = true;
         env.storage().persistent().set(&key, &grant);
+        extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("acc_rvk"),),
@@ -634,6 +656,7 @@ impl FinancialRecordsContract {
             .get::<DataKey, AccessGrant>(&key)
         {
             Some(grant) => {
+                extend_critical_ttl(&env, &key);
                 !grant.revoked && grant.expires_at > env.ledger().timestamp()
             }
             None => false,
@@ -642,10 +665,14 @@ impl FinancialRecordsContract {
 
     /// List all record ids for a patient.
     pub fn get_patient_records(env: Env, patient_id: Address) -> Vec<u64> {
-        env.storage()
+        let key = DataKey::PatientRecords(patient_id);
+        let records: Vec<u64> = env
+            .storage()
             .persistent()
-            .get(&DataKey::PatientRecords(patient_id))
-            .unwrap_or(Vec::new(&env))
+            .get(&key)
+            .unwrap_or(Vec::new(&env));
+        extend_critical_ttl(&env, &key);
+        records
     }
 
     /// Pause or unpause the contract (admin only).

@@ -136,6 +136,8 @@ pub enum DataKey {
     ProviderHospital(Address, Address),
     /// Address of the doctor-registry contract consulted by `is_active_provider`.
     DoctorRegistry,
+    /// Addresses authorised to call `set_active` (e.g. healthcare-credentialing).
+    TrustedAuthority(Address),
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -150,7 +152,9 @@ impl ProviderRegistry {
     pub fn __constructor(env: Env, admin: Address) {
         validate_nonzero_address(&admin).expect("admin address must not be zero");
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().set(&DataKey::Initialized, &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Initialized);
     }
 
     /// Authorise an external contract (e.g. healthcare-credentialing) to update the
@@ -170,6 +174,7 @@ impl ProviderRegistry {
         let key = DataKey::TrustedAuthority(authority.clone());
         if trusted {
             env.storage().persistent().set(&key, &true);
+            ttl_config::extend_critical_ttl(&env, &key);
         } else {
             env.storage().persistent().remove(&key);
         }
@@ -207,6 +212,7 @@ impl ProviderRegistry {
             .ok_or(Error::NotAProvider)?;
         profile.active = active;
         env.storage().persistent().set(&key, &profile);
+        ttl_config::extend_critical_ttl(&env, &key);
         env.events().publish(
             (symbol_short!("set_active"), provider),
             active,
@@ -230,6 +236,7 @@ impl ProviderRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::DoctorRegistry, &doctor_registry);
+        ttl_config::extend_critical_ttl(&env, &DataKey::DoctorRegistry);
         env.events().publish(
             (symbol_short!("set_docreg"), admin),
             doctor_registry,
@@ -245,6 +252,7 @@ impl ProviderRegistry {
     /// `set_doctor_registry`, the provider must also be active there.
     pub fn is_active_provider(env: Env, provider: Address) -> bool {
         let key = DataKey::Provider(provider.clone());
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let profile: ProviderProfile = match env.storage().persistent().get(&key) {
             Some(p) => p,
             None => return false,
@@ -258,6 +266,7 @@ impl ProviderRegistry {
         if profile.credential.expires_at <= env.ledger().timestamp() {
             return false;
         }
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::DoctorRegistry);
         if let Some(doctor_registry) = env
             .storage()
             .persistent()
@@ -326,6 +335,7 @@ impl ProviderRegistry {
             active: true,
         };
         env.storage().persistent().set(&key, &profile);
+        ttl_config::extend_critical_ttl(&env, &key);
         env.events()
             .publish((symbol_short!("reg_prov"), provider), symbol_short!("ok"));
         Ok(())
@@ -384,18 +394,59 @@ impl ProviderRegistry {
                 active: true,
             };
             env.storage().persistent().set(&key, &profile);
+            ttl_config::extend_critical_ttl(&env, &key);
             results.push_back(BatchEntryStatus::Success);
         }
 
         Ok(results)
     }
 
-    // ── Internal helpers ──────────────────────────────────────────────────────
+    pub fn revoke_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
+        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
+        Self::assert_admin(&env, &admin)?;
+        let key = DataKey::Provider(provider.clone());
+        let mut profile: ProviderProfile = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::RecordNotFound)?;
+
+        profile.active = false;
+        profile.credential.revoked_at = Some(env.ledger().timestamp());
+        env.storage().persistent().set(&key, &profile);
+
+        env.events()
+            .publish((symbol_short!("rev_prov"), provider), symbol_short!("ok"));
+        Ok(())
+    }
+
+    /// Reactivate a previously revoked provider without altering their credential
+    /// anchor. Distinct from `register_provider`, which now rejects re-registration
+    /// of an existing address, and emits its own event for audit-trail clarity.
+    pub fn reactivate_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
+        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
+        Self::assert_admin(&env, &admin)?;
+        let key = DataKey::Provider(provider.clone());
+        let mut profile: ProviderProfile = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::RecordNotFound)?;
+
+        profile.active = true;
+        profile.credential.revoked_at = None;
+        env.storage().persistent().set(&key, &profile);
 
         env.events()
             .publish((symbol_short!("react_pr"), provider), symbol_short!("ok"));
         Ok(())
     }
+
+    // ── Internal helpers ──────────────────────────────────────────────────────
 
     pub fn is_provider(env: Env, provider: Address) -> bool {
         Self::is_provider_active(&env, &provider)
@@ -416,27 +467,30 @@ impl ProviderRegistry {
             return Err(Error::NotAProvider);
         }
 
-        env.storage().persistent().set(
-            &DataKey::ProviderHospital(provider.clone(), hospital.clone()),
-            &affiliated,
-        );
+        let link_key = DataKey::ProviderHospital(provider.clone(), hospital.clone());
+        env.storage().persistent().set(&link_key, &affiliated);
+        ttl_config::extend_critical_ttl(&env, &link_key);
         Ok(())
     }
 
     pub fn is_provider_affiliated(env: Env, provider: Address, hospital: Address) -> bool {
+        let link_key = DataKey::ProviderHospital(provider.clone(), hospital.clone());
+        ttl_config::extend_critical_ttl_if_exists(&env, &link_key);
         Self::is_provider_active(&env, &provider)
             && env
                 .storage()
                 .persistent()
-                .get(&DataKey::ProviderHospital(provider, hospital))
+                .get(&link_key)
                 .unwrap_or(false)
     }
 
     fn is_provider_active(env: &Env, provider: &Address) -> bool {
+        let provider_key = DataKey::Provider(provider.clone());
+        ttl_config::extend_critical_ttl_if_exists(env, &provider_key);
         if let Some(profile) = env
             .storage()
             .persistent()
-            .get::<DataKey, ProviderProfile>(&DataKey::Provider(provider.clone()))
+            .get::<DataKey, ProviderProfile>(&provider_key)
         {
             if !(profile.active
                 && profile.credential.revoked_at.is_none()
@@ -444,6 +498,7 @@ impl ProviderRegistry {
             {
                 return false;
             }
+            ttl_config::extend_critical_ttl_if_exists(env, &DataKey::DoctorRegistry);
             if let Some(doctor_registry) = env
                 .storage()
                 .persistent()
@@ -455,6 +510,13 @@ impl ProviderRegistry {
         } else {
             false
         }
+    }
+
+    fn assert_initialized(env: &Env) -> Result<(), Error> {
+        if !env.storage().persistent().has(&DataKey::Initialized) {
+            return Err(Error::NotInitialized);
+        }
+        Ok(())
     }
 
     fn assert_not_initialized(env: &Env) -> Result<(), Error> {
@@ -471,6 +533,7 @@ impl ProviderRegistry {
     }
 
     fn assert_admin(env: &Env, caller: &Address) -> Result<(), Error> {
+        ttl_config::extend_critical_ttl_if_exists(env, &DataKey::Admin);
         let admin: Address = env
             .storage()
             .persistent()
@@ -484,6 +547,7 @@ impl ProviderRegistry {
     }
 
     fn assert_admin_or_trusted(env: &Env, caller: &Address) -> Result<(), Error> {
+        ttl_config::extend_critical_ttl_if_exists(env, &DataKey::Admin);
         let admin: Address = env
             .storage()
             .persistent()
@@ -492,10 +556,12 @@ impl ProviderRegistry {
         if &admin == caller {
             return Ok(());
         }
+        let trust_key = DataKey::TrustedAuthority(caller.clone());
+        ttl_config::extend_critical_ttl_if_exists(env, &trust_key);
         let trusted: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::TrustedAuthority(caller.clone()))
+            .get(&trust_key)
             .unwrap_or(false);
         if trusted {
             Ok(())

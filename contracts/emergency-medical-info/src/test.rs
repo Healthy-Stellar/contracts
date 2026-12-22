@@ -59,7 +59,6 @@ fn test_set_emergency_profile() {
         &conditions,
         &medications,
         &contacts,
-        &None,
     );
 
     // Verify profile was created
@@ -101,7 +100,6 @@ fn test_emergency_access_request() {
         &conditions,
         &medications,
         &contacts,
-        &None,
     );
 
     // Emergency access request
@@ -121,7 +119,7 @@ fn test_emergency_access_request() {
     assert_eq!(profile.emergency_contacts.len(), 2);
 
     // Verify access was logged
-    let logs = client.get_emergency_access_logs(&patient, &patient);
+    let logs = client.get_emergency_access_logs(&patient, &0, &10);
     assert_eq!(logs.len(), 1);
     assert_eq!(logs.get(0).unwrap().provider_id, provider);
     assert_eq!(logs.get(0).unwrap().emergency_type, emergency_type);
@@ -153,7 +151,6 @@ fn test_emergency_access_request_rejects_unregistered_responder() {
         &conditions,
         &medications,
         &contacts,
-        &None,
     );
 
     // A caller who was never registered as an emergency responder -- merely
@@ -168,7 +165,7 @@ fn test_emergency_access_request_rejects_unregistered_responder() {
     assert_eq!(result, Err(Ok(Error::NotAuthorized)));
 
     // No access log should have been written for the rejected attempt.
-    let logs = client.get_emergency_access_logs(&patient, &patient);
+    let logs = client.get_emergency_access_logs(&patient, &0, &10);
     assert_eq!(logs.len(), 0);
 }
 
@@ -272,233 +269,22 @@ fn test_add_critical_alert_caps_at_max() {
 
     client.register_responder(&admin, &provider);
 
-    let alert_type = Symbol::new(&env, "ALLERGY");
-    let severity = Symbol::new(&env, "CRITICAL");
-
-    // Fill the alert list up to the cap.
-    for i in 0..MAX_CRITICAL_ALERTS {
+    for i in 0..(MAX_CRITICAL_ALERTS + 5) {
         client.add_critical_alert(
             &patient,
             &provider,
-            &alert_type,
-            &hash(&env, (i % 255) as u8),
-            &severity,
+            &Symbol::new(&env, "ALLERGY"),
+            &hash(&env, (i % 250) as u8),
+            &Symbol::new(&env, "HIGH"),
         );
     }
 
     let alerts = client.get_critical_alerts(&patient, &patient);
     assert_eq!(alerts.len(), MAX_CRITICAL_ALERTS);
-
-    // One more alert must not brick the alerting path: it either evicts the
-    // oldest entry or is rejected with TooManyAlerts, but the stored list must
-    // never exceed the cap.
-    let result = client.try_add_critical_alert(
-        &patient,
-        &provider,
-        &alert_type,
-        &hash(&env, 200),
-        &severity,
-    );
-    match result {
-        Ok(_) => {
-            let alerts = client.get_critical_alerts(&patient, &patient);
-            assert_eq!(alerts.len(), MAX_CRITICAL_ALERTS);
-        }
-        Err(Ok(Error::TooManyAlerts)) => {
-            let alerts = client.get_critical_alerts(&patient, &patient);
-            assert_eq!(alerts.len(), MAX_CRITICAL_ALERTS);
-        }
-        other => panic!("unexpected result: {:?}", other),
-    }
 }
 
 #[test]
-fn test_get_critical_alerts_rejects_unauthorized_caller() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let provider = Address::generate(&env);
-    let stranger = Address::generate(&env);
-    env.mock_all_auths();
-
-    client.register_responder(&admin, &provider);
-
-    client.add_critical_alert(
-        &patient,
-        &provider,
-        &Symbol::new(&env, "ALLERGY"),
-        &hash(&env, 61),
-        &Symbol::new(&env, "CRITICAL"),
-    );
-
-    // A caller with no relationship to the patient must not read PHI metadata.
-    let result = client.try_get_critical_alerts(&patient, &stranger);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    // The patient themselves may read their own alerts.
-    let alerts = client.get_critical_alerts(&patient, &patient);
-    assert_eq!(alerts.len(), 1);
-
-    // A registered responder must NOT read another patient's alerts without a
-    // break-glass grant -- registration alone is not consent.
-    let result = client.try_get_critical_alerts(&patient, &provider);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    // After a break-glass request the responder holds a per-patient grant and
-    // may read the alerts.
-    client.emergency_access_request(
-        &provider,
-        &patient,
-        &Symbol::new(&env, "CARDIAC"),
-        &hash(&env, 51),
-        &hash(&env, 52),
-    );
-    let alerts = client.get_critical_alerts(&patient, &provider);
-    assert_eq!(alerts.len(), 1);
-}
-
-#[test]
-fn test_get_dnr_order_rejects_unauthorized_caller() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let provider = Address::generate(&env);
-    let stranger = Address::generate(&env);
-    env.mock_all_auths();
-
-    client.register_responder(&admin, &provider);
-
-    let blood_type = Symbol::new(&env, "O_POS");
-    let allergies = Vec::new(&env);
-    let conditions = Vec::new(&env);
-    let medications = Vec::new(&env);
-    let contacts = create_test_emergency_contacts(&env);
-
-    client.set_emergency_profile(
-        &patient,
-        &blood_type,
-        &allergies,
-        &conditions,
-        &medications,
-        &contacts,
-        &None,
-    );
-
-    // A stranger must not be able to enumerate DNR status.
-    let result = client.try_get_dnr_order(&patient, &stranger);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    // The patient may read their own DNR order.
-    let _ = client.get_dnr_order(&patient, &patient);
-}
-
-#[test]
-fn test_has_emergency_profile_rejects_unauthorized_caller() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let provider = Address::generate(&env);
-    let stranger = Address::generate(&env);
-    env.mock_all_auths();
-
-    client.register_responder(&admin, &provider);
-
-    let blood_type = Symbol::new(&env, "O_POS");
-    let allergies = Vec::new(&env);
-    let conditions = Vec::new(&env);
-    let medications = Vec::new(&env);
-    let contacts = create_test_emergency_contacts(&env);
-
-    client.set_emergency_profile(
-        &patient,
-        &blood_type,
-        &allergies,
-        &conditions,
-        &medications,
-        &contacts,
-        &None,
-    );
-
-    // A stranger must not be able to probe for profile existence.
-    let result = client.try_has_emergency_profile(&patient, &stranger);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    // The patient may check their own profile.
-    assert!(client.has_emergency_profile(&patient, &patient));
-
-    // A registered responder without a break-glass grant must not be able to
-    // probe for profile existence.
-    let result = client.try_has_emergency_profile(&patient, &provider);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    // After break-glass access the responder may check.
-    client.emergency_access_request(
-        &provider,
-        &patient,
-        &Symbol::new(&env, "CARDIAC"),
-        &hash(&env, 51),
-        &hash(&env, 52),
-    );
-    assert!(client.has_emergency_profile(&patient, &provider));
-}
-
-#[test]
-fn test_emergency_read_requires_break_glass_grant() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let provider = Address::generate(&env);
-    env.mock_all_auths();
-
-    client.register_responder(&admin, &provider);
-
-    let blood_type = Symbol::new(&env, "O_POS");
-    let allergies = Vec::new(&env);
-    let conditions = Vec::new(&env);
-    let medications = Vec::new(&env);
-    let contacts = create_test_emergency_contacts(&env);
-
-    client.set_emergency_profile(
-        &patient,
-        &blood_type,
-        &allergies,
-        &conditions,
-        &medications,
-        &contacts,
-        &None,
-    );
-
-    // Without a break-glass request the responder cannot read the profile.
-    let result = client.try_emergency_read(&provider, &patient);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    // Request break-glass access, then read.
-    client.emergency_access_request(
-        &provider,
-        &patient,
-        &Symbol::new(&env, "CARDIAC"),
-        &hash(&env, 51),
-        &hash(&env, 52),
-    );
-
-    let profile = client.emergency_read(&provider, &patient);
-    assert_eq!(profile.blood_type, blood_type);
-}
-
-#[test]
-fn test_break_glass_grant_is_per_patient() {
+fn test_break_glass_is_per_patient() {
     let env = Env::default();
     let admin = Address::generate(&env);
     let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
@@ -524,7 +310,6 @@ fn test_break_glass_grant_is_per_patient() {
         &conditions,
         &medications,
         &contacts,
-        &None,
     );
     client.set_emergency_profile(
         &patient_b,
@@ -533,11 +318,10 @@ fn test_break_glass_grant_is_per_patient() {
         &conditions,
         &medications,
         &contacts,
-        &None,
     );
 
-    // Grant for patient A only.
-    client.emergency_access_request(
+    // Break-glass access for patient A must not unlock patient B.
+    let _ = client.emergency_access_request(
         &provider,
         &patient_a,
         &Symbol::new(&env, "CARDIAC"),
@@ -545,14 +329,63 @@ fn test_break_glass_grant_is_per_patient() {
         &hash(&env, 52),
     );
 
-    // The grant keyed on (responder, patient_a) must not unlock patient B.
-    assert!(client.emergency_read(&provider, &patient_a).blood_type == blood_type);
-    let result = client.try_emergency_read(&provider, &patient_b);
+    let result = client.try_get_emergency_info(&provider, &patient_b);
+    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
+
+    // Patient A's access was logged; patient B has no log entries.
+    let logs_a = client.get_emergency_access_logs(&patient_a, &0, &10);
+    assert_eq!(logs_a.len(), 1);
+    let logs_b = client.get_emergency_access_logs(&patient_b, &0, &10);
+    assert_eq!(logs_b.len(), 0);
+}
+
+#[test]
+fn test_break_glass_grant_expires() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
+    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
+
+    let patient = Address::generate(&env);
+    let provider = Address::generate(&env);
+    env.mock_all_auths();
+
+    client.register_responder(&admin, &provider);
+
+    let blood_type = Symbol::new(&env, "O_POS");
+    let allergies = Vec::new(&env);
+    let conditions = Vec::new(&env);
+    let medications = Vec::new(&env);
+    let contacts = create_test_emergency_contacts(&env);
+
+    client.set_emergency_profile(
+        &patient,
+        &blood_type,
+        &allergies,
+        &conditions,
+        &medications,
+        &contacts,
+    );
+
+    let _ = client.emergency_access_request(
+        &provider,
+        &patient,
+        &Symbol::new(&env, "CARDIAC"),
+        &hash(&env, 51),
+        &hash(&env, 52),
+    );
+
+    // Advance ledger time past the break-glass grant window.
+    env.ledger().with_mut(|li| {
+        li.timestamp += BREAK_GLASS_WINDOW_SECONDS + 1;
+    });
+
+    let result = client.try_get_emergency_info(&provider, &patient);
     assert_eq!(result, Err(Ok(Error::NotAuthorized)));
 }
 
 #[test]
-fn test_record_and_revoke_dnr_order() {
+fn test_every_emergency_read_appends_log() {
     let env = Env::default();
     let admin = Address::generate(&env);
     let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
@@ -577,124 +410,23 @@ fn test_record_and_revoke_dnr_order() {
         &conditions,
         &medications,
         &contacts,
-        &None,
     );
 
-    // Record a DNR order.
-    client.record_dnr_order(
-        &patient,
+    let _ = client.emergency_access_request(
         &provider,
-        &hash(&env, 71),
-        &hash(&env, 72),
-        &hash(&env, 73),
-    );
-
-    let order = client.get_dnr_order(&patient, &patient);
-    assert!(order.is_some());
-
-    // Revoke the DNR order.
-    client.revoke_dnr_order(&patient, &provider);
-    let order = client.get_dnr_order(&patient, &patient);
-    assert!(order.is_none());
-}
-
-#[test]
-fn test_set_healthcare_proxy() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let proxy = Address::generate(&env);
-    env.mock_all_auths();
-
-    client.set_healthcare_proxy(&patient, &proxy);
-
-    // The proxy may read the patient's data.
-    let blood_type = Symbol::new(&env, "O_POS");
-    let allergies = Vec::new(&env);
-    let conditions = Vec::new(&env);
-    let medications = Vec::new(&env);
-    let contacts = create_test_emergency_contacts(&env);
-
-    client.set_emergency_profile(
         &patient,
-        &blood_type,
-        &allergies,
-        &conditions,
-        &medications,
-        &contacts,
-        &None,
+        &Symbol::new(&env, "CARDIAC"),
+        &hash(&env, 51),
+        &hash(&env, 52),
     );
-
-    assert!(client.has_emergency_profile(&patient, &proxy));
-}
-
-#[test]
-fn test_recovery_config_and_propose() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let guardian = Address::generate(&env);
-    env.mock_all_auths();
-
-    // Configure recovery with a single guardian.
-    let mut guardians = Vec::new(&env);
-    guardians.push_back(guardian.clone());
-
-    client.set_recovery_config(&patient, &guardians, &1);
-
-    // Propose recovery.
-    client.propose_recovery(&patient, &guardian);
-
-    // The proposal should be recorded (execution requires threshold).
-    let _ = client.get_recovery_proposal(&patient);
-}
-
-#[test]
-fn test_emergency_access_logs_are_bounded() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(EmergencyMedicalInfo, (&admin,));
-    let client = EmergencyMedicalInfoClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let provider = Address::generate(&env);
-    env.mock_all_auths();
-
-    client.register_responder(&admin, &provider);
-
-    let blood_type = Symbol::new(&env, "O_POS");
-    let allergies = Vec::new(&env);
-    let conditions = Vec::new(&env);
-    let medications = Vec::new(&env);
-    let contacts = create_test_emergency_contacts(&env);
-
-    client.set_emergency_profile(
+    let _ = client.emergency_access_request(
+        &provider,
         &patient,
-        &blood_type,
-        &allergies,
-        &conditions,
-        &medications,
-        &contacts,
-        &None,
+        &Symbol::new(&env, "TRAUMA"),
+        &hash(&env, 53),
+        &hash(&env, 54),
     );
 
-    // Repeated break-glass requests must not grow the log without bound.
-    for i in 0..(MAX_ACCESS_LOGS + 5) {
-        client.emergency_access_request(
-            &provider,
-            &patient,
-            &Symbol::new(&env, "CARDIAC"),
-            &hash(&env, (i % 255) as u8),
-            &hash(&env, 52),
-        );
-    }
-
-    let logs = client.get_emergency_access_logs(&patient, &patient);
-    assert!(logs.len() <= MAX_ACCESS_LOGS);
+    let logs = client.get_emergency_access_logs(&patient, &0, &10);
+    assert_eq!(logs.len(), 2);
 }

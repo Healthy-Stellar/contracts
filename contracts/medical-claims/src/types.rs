@@ -49,6 +49,10 @@ pub enum Error {
     InvalidAdjudicationLines = 22,
     /// Service-line diagnosis pointers must reference 1-4 submitted diagnoses.
     InvalidDiagnosisPointers = 23,
+    /// #1220: Claim service date is in the future.
+    InvalidServiceDate = 24,
+    /// #1220: Claim is disputed; payments are blocked until resolved.
+    ClaimDisputed = 25,
 }
 
 #[contracttype]

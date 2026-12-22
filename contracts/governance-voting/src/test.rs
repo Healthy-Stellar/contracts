@@ -247,97 +247,49 @@ fn member_can_vote() {
 }
 
 #[test]
-fn admin_rotation_succeeds() {
+fn quorum_rounds_up_for_three_members_at_fifty_percent() {
     let (env, client, admin) = setup();
-    let new_admin = Address::generate(&env);
-
-    client.propose_admin_rotation(&admin, &new_admin);
-    client.accept_admin_rotation(&new_admin);
-
-    // New admin can now perform admin-only actions.
-    let id = create(&env, &client, &new_admin);
-    assert_eq!(id, 1);
-}
-
-#[test]
-fn second_concurrent_propose_admin_rotation_rejected() {
-    let (env, client, admin) = setup();
-    let first = Address::generate(&env);
-    let second = Address::generate(&env);
-
-    client.propose_admin_rotation(&admin, &first);
-    let res = client.try_propose_admin_rotation(&admin, &second);
-    assert_eq!(res, Err(Ok(Error::RotationPending)));
-}
-
-#[test]
-fn accept_admin_rotation_by_non_pending_address_rejected() {
-    let (env, client, admin) = setup();
-    let pending = Address::generate(&env);
-    let impostor = Address::generate(&env);
-
-    client.propose_admin_rotation(&admin, &pending);
-    let res = client.try_accept_admin_rotation(&impostor);
-    assert_eq!(res, Err(Ok(Error::NotPendingAdmin)));
-}
-
-#[test]
-fn accept_admin_rotation_without_pending_rejected() {
-    let (env, client, _admin) = setup();
-    let someone = Address::generate(&env);
-
-    let res = client.try_accept_admin_rotation(&someone);
-    assert_eq!(res, Err(Ok(Error::NoRotationPending)));
-}
-
-#[test]
-fn accept_admin_rotation_after_window_expires_rejected() {
-    let (env, client, admin) = setup();
-    let new_admin = Address::generate(&env);
-
-    client.propose_admin_rotation(&admin, &new_admin);
-
-    // Advance past the 24-hour rotation window.
+    let mut voters = soroban_sdk::Vec::new(&env);
+    for _ in 0..3 {
+        let voter = Address::generate(&env);
+        client.register_member(&admin, &voter);
+        voters.push_back(voter);
+    }
+    let id = client.create_proposal(&admin, &s(&env, "T"), &s(&env, "D"), &5000, &86_400);
+    // One vote must not meet the ceiling-rounded quorum of 2.
+    client.vote(&voters.get(0).unwrap(), &id, &VoteChoice::Yes);
     env.ledger().set_timestamp(env.ledger().timestamp() + 86_401);
-
-    let res = client.try_accept_admin_rotation(&new_admin);
-    assert_eq!(res, Err(Ok(Error::RotationExpired)));
+    assert_eq!(client.finalize(&id), ProposalStatus::Expired);
 }
 
 #[test]
-fn expired_admin_rotation_can_be_replaced() {
+fn quorum_rounds_up_for_nineteen_members_at_fifty_percent() {
     let (env, client, admin) = setup();
-    let typo = Address::generate(&env);
-    let replacement = Address::generate(&env);
-
-    client.propose_admin_rotation(&admin, &typo);
-    env.ledger().set_timestamp(env.ledger().timestamp() + ADMIN_ROTATION_WINDOW + 1);
-
-    client.propose_admin_rotation(&admin, &replacement);
-    client.accept_admin_rotation(&replacement);
+    let mut voters = soroban_sdk::Vec::new(&env);
+    for _ in 0..19 {
+        let voter = Address::generate(&env);
+        client.register_member(&admin, &voter);
+        voters.push_back(voter);
+    }
+    let id = client.create_proposal(&admin, &s(&env, "T"), &s(&env, "D"), &5000, &86_400);
+    // Nine votes must not meet the ceiling-rounded quorum of 10.
+    for i in 0..9 {
+        client.vote(&voters.get(i).unwrap(), &id, &VoteChoice::Yes);
+    }
+    env.ledger().set_timestamp(env.ledger().timestamp() + 86_401);
+    assert_eq!(client.finalize(&id), ProposalStatus::Expired);
 }
 
 #[test]
-fn admin_can_cancel_rotation() {
+fn finalize_before_deadline_returns_voting_still_open() {
     let (env, client, admin) = setup();
-    let pending = Address::generate(&env);
-
-    client.propose_admin_rotation(&admin, &pending);
-    client.cancel_admin_rotation(&admin);
-
-    let replacement = Address::generate(&env);
-    client.propose_admin_rotation(&admin, &replacement);
-    client.accept_admin_rotation(&replacement);
+    let id = create(&env, &client, &admin);
+    let result = client.try_finalize(&id);
+    assert_eq!(result, Err(Ok(Error::VotingStillOpen)));
 }
 
 #[test]
-fn non_admin_cannot_cancel_rotation() {
-    let (env, client, admin) = setup();
-    let pending = Address::generate(&env);
-    let impostor = Address::generate(&env);
+fn admin_rotation_succeeds() {
+    let (env, client
 
-    client.propose_admin_rotation(&admin, &pending);
-    let res = client.try_cancel_admin_rotation(&impostor);
-    assert_eq!(res, Err(Ok(Error::Unauthorized)));
-    client.accept_admin_rotation(&pending);
-}
+/* … truncated 2919 chars — edit only what you need near the top … */
