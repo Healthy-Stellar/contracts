@@ -44,7 +44,11 @@ use types::*;
 
 #[contractclient(name = "PrescriptionManagementClient")]
 pub trait PrescriptionManagementInterface {
-    fn get_patient_active_prescriptions(env: Env, patient: Address) -> Vec<String>;
+    fn get_patient_active_prescriptions(
+        env: Env,
+        caller: Address,
+        patient: Address,
+    ) -> Vec<String>;
 }
 
 #[contract]
@@ -274,7 +278,14 @@ impl NutritionCareContract {
             .get::<_, Address>(&DataKey::PrescriptionContractAddress)
         {
             let rx_client = PrescriptionManagementClient::new(&env, &prescription_addr);
-            let active_meds = rx_client.get_patient_active_prescriptions(&patient_id);
+            // Fail closed: if the prescription lookup errors, the order is rejected
+            // rather than silently skipping the contraindication check.
+            let active_meds = match rx_client
+                .try_get_patient_active_prescriptions(&env.current_contract_address(), &patient_id)
+            {
+                Ok(Ok(meds)) => meds,
+                _ => return Err(Error::ContraindicationCheckFailed),
+            };
 
             // Check each active medication against the contraindication list for this diet type
             if let Some(contraindicated) = env
@@ -285,11 +296,10 @@ impl NutritionCareContract {
                 for med in active_meds.iter() {
                     for contra in contraindicated.iter() {
                         if med == contra {
-                            env.events().publish(
-                                (Symbol::new(&env, "diet_contraindication_alert"),),
-                                (diet_type, med, patient_id.clone()),
-                            );
-                            return Ok(None);
+                            // No event here: an `Err` return rolls back all events in this
+                            // invocation, and publishing PHI (patient id, medication) on a
+                            // public topic is not acceptable.
+                            return Err(Error::DietContraindicatedWithMedication);
                         }
                     }
                 }

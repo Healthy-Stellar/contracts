@@ -393,6 +393,9 @@ pub enum DataKey {
     /// `count_and_prune_active_prescriptions`), so it stays close to the
     /// patient's actual active count rather than growing unboundedly.
     PatientPrescriptions(Address),
+    /// Contract allow-listed to read a patient's active medication names
+    /// (set by admin via `set_active_medication_reader`).
+    ActiveMedicationReader,
     /// Per-caller nonce for replay attack protection: (caller) -> u64
     CallerNonce(Address),
     /// Prescription template storage: (template_id) -> StoredTemplate
@@ -1529,6 +1532,57 @@ impl PrescriptionContract {
         }
 
         Ok(matched)
+    }
+
+    /// Allow-list a single caller contract to read patient active medications
+    /// (admin only). Replaces any previously configured reader.
+    pub fn set_active_medication_reader(
+        env: Env,
+        admin: Address,
+        reader: Address,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        require_admin(&env, &admin)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::ActiveMedicationReader, &reader);
+        Ok(())
+    }
+
+    /// PHI read: medication names of `patient`'s currently active prescriptions.
+    /// `caller` must authenticate and must be the allow-listed reader contract
+    /// (see `set_active_medication_reader`). Fails closed if no reader is configured.
+    pub fn get_patient_active_prescriptions(
+        env: Env,
+        caller: Address,
+        patient: Address,
+    ) -> Result<Vec<String>, Error> {
+        caller.require_auth();
+        let reader: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ActiveMedicationReader)
+            .ok_or(Error::Unauthorized)?;
+        if caller != reader {
+            return Err(Error::Unauthorized);
+        }
+
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PatientPrescriptions(patient))
+            .unwrap_or(Vec::new(&env));
+        let now = env.ledger().timestamp();
+
+        let mut names: Vec<String> = Vec::new(&env);
+        for id in ids.iter() {
+            if let Some(prescription) = get_prescription(&env, id) {
+                if is_prescription_active(&prescription, now) {
+                    names.push_back(prescription.medication_name);
+                }
+            }
+        }
+        Ok(names)
     }
 
     pub fn override_interaction_warning(
