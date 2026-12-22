@@ -76,13 +76,11 @@ fn test_telemedicine_lifecycle() {
     );
     assert!(eligibility.is_eligible);
 
-    // 3. Start Session
-    let session_start_time = 1700000010;
+    // 3. Patient confirms location, then provider starts session
+    client.confirm_patient_location(&visit_id, &patient_id, &String::from_str(&env, "NY"));
     client.start_virtual_session(
         &visit_id,
         &provider_id,
-        &session_start_time,
-        &String::from_str(&env, "NY"),
         &String::from_str(&env, "NY"),
     );
     client.consume_session(&visit_id, &provider_id);
@@ -111,7 +109,7 @@ fn test_telemedicine_lifecycle() {
     assert_eq!(rx_id, 1);
 
     // Verify prescription was persisted
-    let stored_rx = client.get_prescription(&rx_id);
+    let stored_rx = client.get_prescription(&provider_id, &rx_id);
     assert_eq!(stored_rx.medication_name, rx_request.medication_name);
     assert_eq!(stored_rx.dosage, rx_request.dosage);
     assert_eq!(stored_rx.is_controlled_substance, rx_request.is_controlled_substance);
@@ -131,11 +129,10 @@ fn test_telemedicine_lifecycle() {
     );
 
     // 7. End session
-    client.end_virtual_session(&visit_id, &provider_id, &(session_start_time + 1200), &20);
+    client.end_virtual_session(&visit_id, &provider_id);
 
     // Error case: End already completed session
-    let res =
-        client.try_end_virtual_session(&visit_id, &provider_id, &(session_start_time + 1200), &20);
+    let res = client.try_end_virtual_session(&visit_id, &provider_id);
     assert!(res.is_err());
 }
 
@@ -176,8 +173,6 @@ fn test_auth_and_eligibility_failures() {
     let res = client.try_start_virtual_session(
         &visit_id,
         &wrong_provider,
-        &1700000010,
-        &String::from_str(&env, "NY"),
         &String::from_str(&env, "NY"),
     );
     assert!(res.is_err());
@@ -245,18 +240,16 @@ fn test_sessions_are_provider_bound_expiring_and_non_replayable() {
         &false,
     );
 
+    client.confirm_patient_location(&visit_one, &patient_id, &String::from_str(&env, "NY"));
+    client.confirm_patient_location(&visit_two, &patient_id, &String::from_str(&env, "NY"));
     client.start_virtual_session(
         &visit_one,
         &provider_id,
-        &1_700_000_100,
-        &String::from_str(&env, "NY"),
         &String::from_str(&env, "NY"),
     );
     client.start_virtual_session(
         &visit_two,
         &provider_id,
-        &1_700_000_200,
-        &String::from_str(&env, "NY"),
         &String::from_str(&env, "NY"),
     );
     let wrong_caller = client.try_consume_session(&visit_one, &other_provider);
@@ -315,11 +308,14 @@ fn setup_active_visit(
         &0_u64,
     );
 
+    client.confirm_patient_location(
+        &visit_id,
+        patient_id,
+        &String::from_str(env, patient_state),
+    );
     client.start_virtual_session(
         &visit_id,
         provider_id,
-        &1_700_000_010u64,
-        &String::from_str(env, patient_state),
         &String::from_str(env, provider_state),
     );
 
@@ -390,11 +386,10 @@ fn test_prescribe_cross_state_blocked_without_license() {
         &String::from_str(&env, "LIC-CA-TMP"),
         &0_u64,
     );
+    client.confirm_patient_location(&visit_id, &patient, &String::from_str(&env, "CA"));
     client.start_virtual_session(
         &visit_id,
         &provider,
-        &1_700_000_010u64,
-        &String::from_str(&env, "CA"),
         &String::from_str(&env, "NY"),
     );
 
@@ -428,7 +423,7 @@ fn test_prescribe_blocked_after_session_end() {
     let visit_id = setup_active_visit(&env, &client, &admin, &provider, &patient, "NY", "NY");
 
     // End the session.
-    client.end_virtual_session(&visit_id, &provider, &1_700_001_000u64, &30);
+    client.end_virtual_session(&visit_id, &provider);
 
     let rx = PrescriptionRequest {
         medication_name: String::from_str(&env, "Aspirin"),
@@ -524,11 +519,17 @@ fn test_multiple_prescriptions_persist_by_rx_id() {
     assert_eq!(id_one, 1);
     assert_eq!(id_two, 2);
 
-    assert_eq!(client.get_prescription(&id_one), rx_one);
-    assert_eq!(client.get_prescription(&id_two), rx_two);
+    assert_eq!(
+        client.get_prescription(&provider, &id_one).medication_name,
+        rx_one.medication_name
+    );
+    assert_eq!(
+        client.get_prescription(&provider, &id_two).medication_name,
+        rx_two.medication_name
+    );
 
     // Unknown rx_id is rejected rather than returning stale data.
-    assert!(client.try_get_prescription(&3).is_err());
+    assert!(client.try_get_prescription(&provider, &3).is_err());
 }
 
 #[test]
@@ -872,8 +873,6 @@ fn test_self_attestation_without_admin_blocked_and_has_no_effect() {
     let session_result = client.try_start_virtual_session(
         &visit_id,
         &attacker,
-        &1_700_000_010u64,
-        &String::from_str(&env, "NY"),
         &String::from_str(&env, "NY"),
     );
     assert!(

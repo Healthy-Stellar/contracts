@@ -331,7 +331,7 @@ fn test_order_diet_success() {
         &Some(1500u32),
         &Some(1800u32),
         &Some(String::from_str(&env, "No added sugar")),
-    );
+    ).unwrap();
 
     assert_eq!(order_id, 1);
 }
@@ -349,7 +349,7 @@ fn test_order_diet_no_optional_fields() {
         &None,
         &None,
         &None,
-    );
+    ).unwrap();
 
     assert_eq!(order_id, 1);
 }
@@ -367,7 +367,7 @@ fn test_order_diet_increments_ids() {
         &None,
         &None,
         &None,
-    );
+    ).unwrap();
 
     let id2 = client.order_therapeutic_diet(
         &patient,
@@ -377,7 +377,7 @@ fn test_order_diet_increments_ids() {
         &None,
         &None,
         &None,
-    );
+    ).unwrap();
 
     assert_eq!(id1, 1);
     assert_eq!(id2, 2);
@@ -396,7 +396,7 @@ fn test_get_diet_order_stored_correctly() {
         &Some(2000u32),
         &Some(2200u32),
         &Some(String::from_str(&env, "Low potassium")),
-    );
+    ).unwrap();
 
     let order = client.get_diet_order(&order_id);
     assert_eq!(order.order_id, order_id);
@@ -975,7 +975,7 @@ fn test_full_nutrition_care_workflow() {
         &None,
         &Some(1800u32),
         &None,
-    );
+    ).unwrap();
     assert_eq!(order_id, 1);
 
     // Step 6: Document intervention
@@ -1839,4 +1839,51 @@ fn test_init_contraindication_admin_once() {
 
     let result = client.try_init_contraindication_admin(&attacker);
     assert!(result.is_err());
+}
+
+/// Mock prescription contract used to simulate active prescriptions for
+/// contraindication testing.
+#[contract]
+pub struct MockPrescriptionContract;
+
+#[contractimpl]
+impl MockPrescriptionContract {
+    pub fn get_patient_active_prescriptions(_env: Env, _patient: Address) -> Vec<String> {
+        let mut meds = Vec::new(&_env);
+        meds.push_back(String::from_str(&_env, "ibuprofen"));
+        meds
+    }
+}
+
+/// A diet contraindication must publish the alert event and return Ok(None)
+/// instead of Err, so the event write persists.
+#[test]
+fn test_order_diet_contraindication_publishes_alert_and_returns_none() {
+    let (env, patient, _, provider) = setup();
+    let client = register(&env);
+    let admin = Address::generate(&env);
+
+    // Set up contraindication admin, list, and prescription contract.
+    client.set_contraindication_admin(&admin);
+    client.add_contraindication(
+        &admin,
+        &symbol_short!("renal"),
+        &String::from_str(&env, "ibuprofen"),
+    );
+
+    let mock_id = env.register(MockPrescriptionContract, ());
+    client.set_prescription_contract(&admin, &mock_id);
+
+    // Order a renal diet while the patient is on ibuprofen → contraindicated.
+    // The function must return Ok(None) (no order placed) instead of Err.
+    let result = client.order_therapeutic_diet(
+        &patient,
+        &provider,
+        &symbol_short!("renal"),
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+    assert_eq!(result, None, "contraindicated diet must return Ok(None), not an order id");
 }

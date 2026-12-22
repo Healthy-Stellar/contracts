@@ -266,6 +266,52 @@ fn test_create_discharge_orders_with_override_when_not_ready() {
 }
 
 #[test]
+fn test_second_discharge_order_bumps_version_and_preserves_history() {
+    let (env, admin, _patient, patient_id, hospital_id) = create_test_env();
+    let client = create_client(&env, &admin);
+
+    let plan_id =
+        client.initiate_discharge_planning(&admin, &patient_id, &hospital_id, &1000u64, &2000u64);
+
+    let notes = String::from_str(&env, "Patient stable");
+    client.assess_discharge_readiness(&admin, &plan_id, &85u32, &80u32, &90u32, &notes);
+
+    let mut medications = Vec::new(&env);
+    medications.push_back(DischargeMedication {
+        medication_name: String::from_str(&env, "Aspirin"),
+        dosage: String::from_str(&env, "81mg"),
+        frequency: String::from_str(&env, "Once daily"),
+        duration: String::from_str(&env, "Ongoing"),
+        instructions: String::from_str(&env, "Take with food"),
+    });
+
+    let instructions = String::from_str(&env, "Rest and follow up");
+    let restrictions = String::from_str(&env, "No heavy lifting");
+
+    client.create_discharge_orders(&admin, &plan_id, &medications, &instructions, &restrictions);
+
+    let first_orders = client.get_discharge_orders(&admin, &plan_id);
+    assert_eq!(first_orders.len(), 1);
+    assert_eq!(first_orders.get(0).unwrap().version, 1);
+
+    let second_instructions = String::from_str(&env, "Updated instructions");
+    client.create_discharge_orders(
+        &admin,
+        &plan_id,
+        &medications,
+        &second_instructions,
+        &restrictions,
+    );
+
+    let orders = client.get_discharge_orders(&admin, &plan_id);
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders.get(0).unwrap().version, 1);
+    assert_eq!(orders.get(0).unwrap().instructions, instructions);
+    assert_eq!(orders.get(1).unwrap().version, 2);
+    assert_eq!(orders.get(1).unwrap().instructions, second_instructions);
+}
+
+#[test]
 fn test_arrange_home_health() {
     let (env, admin, _patient, patient_id, hospital_id) = create_test_env();
     let client = create_client(&env, &admin);

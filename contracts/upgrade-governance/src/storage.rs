@@ -1,4 +1,5 @@
 use soroban_sdk::{contracttype, Address, BytesN, Env, Vec};
+use ttl_config::extend_critical_ttl;
 
 use crate::types::{Proposal, ProposalStatus};
 
@@ -49,24 +50,31 @@ pub fn next_proposal_id(env: &Env) -> u64 {
 }
 
 pub fn get_proposal(env: &Env, id: u64) -> Option<UpgradeProposal> {
-    env.storage().persistent().get(&id)
+    let proposal: Option<UpgradeProposal> = env.storage().persistent().get(&id);
+    if proposal.is_some() {
+        extend_critical_ttl(env, &id);
+    }
+    proposal
 }
 
 pub fn set_proposal(env: &Env, id: u64, proposal: &UpgradeProposal) {
     env.storage().persistent().set(&id, proposal);
+    extend_critical_ttl(env, &id);
 }
 
 pub fn get_artifact_approval(env: &Env, hash: &BytesN<32>) -> ArtifactApproval {
-    env.storage()
-        .persistent()
-        .get(hash)
-        .unwrap_or(ArtifactApproval {
-            approvers: Vec::new(env),
-        })
+    let approval: Option<ArtifactApproval> = env.storage().persistent().get(hash);
+    if approval.is_some() {
+        extend_critical_ttl(env, hash);
+    }
+    approval.unwrap_or(ArtifactApproval {
+        approvers: Vec::new(env),
+    })
 }
 
 pub fn set_artifact_approval(env: &Env, hash: &BytesN<32>, approval: &ArtifactApproval) {
     env.storage().persistent().set(hash, approval);
+    extend_critical_ttl(env, hash);
 }
 
 pub fn is_artifact_approved(env: &Env, hash: &BytesN<32>, proposer: &Address) -> bool {
