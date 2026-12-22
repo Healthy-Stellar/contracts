@@ -147,15 +147,18 @@ impl LabManagementContract {
         env.storage()
             .persistent()
             .set(&DataKey::LabOrder(id), &order);
+        ttl_config::extend_critical_ttl(&env, &DataKey::LabOrder(id));
         Ok(id)
     }
 
     pub fn assign_lab(env: Env, order_id: u64, lab_id: Address, _eta: u64) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
+        let order_key = DataKey::LabOrder(order_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &order_key);
         let mut order: LabOrder = env
             .storage()
             .persistent()
-            .get(&DataKey::LabOrder(order_id))
+            .get(&order_key)
             .ok_or(Error::NotFound)?;
         order.provider_id.require_auth();
 
@@ -167,9 +170,8 @@ impl LabManagementContract {
 
         order.lab_id = Some(lab_id);
         order.status = LabOrderStatus::Assigned;
-        env.storage()
-            .persistent()
-            .set(&DataKey::LabOrder(order_id), &order);
+        env.storage().persistent().set(&order_key, &order);
+        ttl_config::extend_critical_ttl(&env, &order_key);
         Ok(())
     }
 
@@ -187,10 +189,12 @@ impl LabManagementContract {
         // VALIDATION PHASE: All validations must pass before any storage writes.
 
         // 1. Verify order exists.
+        let order_key = DataKey::LabOrder(order_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &order_key);
         let mut order: LabOrder = env
             .storage()
             .persistent()
-            .get(&DataKey::LabOrder(order_id))
+            .get(&order_key)
             .ok_or(Error::NotFound)?;
 
         // 2. Verify the caller is the assigned lab.

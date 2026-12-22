@@ -407,3 +407,50 @@ jobs:
 
       - name: Every contract crate must bump its instance TTL
         run: bash scripts/check-instance-ttl.sh
+
+  persistent-ttl-check:
+    name: Persistent TTL Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Trust-anchor crates must extend persistent TTLs
+        run: |
+          set -euo pipefail
+          CRATES=(
+            healthcare-credentialing
+            upgrade-governance
+            insurer-registry
+            zk-eligibility
+            hospital-registry
+            provider-registry
+            doctor-registry
+            nft-badges
+            zk-eligibility-verifier
+          )
+          FAIL=0
+          for crate in "${CRATES[@]}"; do
+            dir="contracts/$crate/src"
+            if [ ! -d "$dir" ]; then
+              echo "::error::expected crate directory $dir not found"
+              FAIL=1
+              continue
+            fi
+            # Count persistent storage writes outside test code.
+            writes=$(grep -rnE '\.persistent\(\)' "$dir" --include='*.rs' \
+              | grep -vE 'test' \
+              | grep -E '\.(set|remove|extend_ttl)\(' \
+              | wc -l | tr -d ' ')
+            # Count persistent TTL extensions outside test code.
+            extends=$(grep -rnE 'extend_critical_ttl|extend_ttl' "$dir" --include='*.rs' \
+              | grep -vE 'test' \
+              | grep -E 'persistent\(\)|extend_critical_ttl' \
+              | wc -l | tr -d ' ')
+            echo "$crate: persistent writes=$writes, persistent TTL extensions=$extends"
+            if [ "$writes" -gt 0 ] && [ "$extends" -eq 0 ]; then
+              echo "::error::$crate has persistent storage writes but no persistent TTL extensions outside tests."
+              FAIL=1
+            fi
+          done
+          exit $FAIL

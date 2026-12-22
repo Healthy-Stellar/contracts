@@ -57,7 +57,18 @@ pub enum Error {
     QuorumBreached     = 14,
     /// The proposed quorum is outside the current signer-set bounds.
     InvalidQuorum      = 15,
+    /// The signer set provided at construction was empty.
+    EmptySigners       = 16,
+    /// The signer set contains the same address more than once.
+    DuplicateSigner    = 17,
+    /// The proposal TTL is outside the allowed [MIN_TTL, MAX_TTL] range.
+    InvalidTtl         = 18,
 }
+
+/// Minimum allowed proposal TTL: 1 hour.
+pub const MIN_TTL: u64 = 3_600;
+/// Maximum allowed proposal TTL: 30 days.
+pub const MAX_TTL: u64 = 2_592_000;
 
 #[contracttype]
 pub enum DataKey {
@@ -113,6 +124,7 @@ pub enum SignerChangeKind {
     Remove,
     SetThreshold(u32),
     SetQuorum(u32),
+    SetTtl(u64),
 }
 
 /// A threshold-gated proposal to change signer membership, threshold, or quorum.
@@ -145,14 +157,37 @@ impl MultisigGovernance {
         threshold: u32,
         ttl_seconds: u64,
         quorum_min: u32,
-    ) {
+    ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        if threshold == 0 || threshold as usize > signers.len() as usize {
-            panic!("invalid threshold");
+
+        // #1205: explicit empty-set check (previously only caught indirectly
+        // by the threshold check).
+        if signers.is_empty() {
+            return Err(Error::EmptySigners);
+        }
+
+        // #1205: reject duplicate signers. Approvals are de-duplicated by
+        // address, so a duplicated signer would make the threshold unreachable
+        // and permanently deadlock governance.
+        let mut sorted: Vec<Address> = signers.clone();
+        sorted.sort();
+        for i in 1..sorted.len() {
+            if sorted.get(i - 1) == sorted.get(i) {
+                return Err(Error::DuplicateSigner);
+            }
+        }
+
+        if threshold == 0 || threshold > signers.len() {
+            return Err(Error::InvalidThreshold);
         }
         if quorum_min > signers.len() {
-            panic!("invalid quorum");
+            return Err(Error::InvalidQuorum);
         }
+        // #1205: a zero (or tiny) TTL expires every proposal in the next ledger.
+        if ttl_seconds < MIN_TTL || ttl_seconds > MAX_TTL {
+            return Err(Error::InvalidTtl);
+        }
+
         env.storage().persistent().set(&DataKey::Signers, &signers);
         env.storage()
             .persistent()
@@ -161,6 +196,13 @@ impl MultisigGovernance {
         env.storage()
             .persistent()
             .set(&DataKey::QuorumMin, &quorum_min);
+
+        ttl_config::extend_persistent_ttl(&env, &DataKey::Signers);
+        ttl_config::extend_persistent_ttl(&env, &DataKey::Threshold);
+        ttl_config::extend_persistent_ttl(&env, &DataKey::Ttl);
+        ttl_config::extend_persistent_ttl(&env, &DataKey::QuorumMin);
+
+        Ok(())
     }
 
     /// Any admin signer may open a new proposal.
@@ -576,6 +618,11 @@ impl MultisigGovernance {
                     return Err(Error::InvalidQuorum);
                 }
             }
+            SignerChangeKind::SetTtl(ttl_seconds) => {
+                if *ttl_seconds < MIN_TTL || *ttl_seconds > MAX_TTL {
+                    return Err(Error::InvalidTtl);
+                }
+            }
         }
 
         let mut approvals: Vec<Address> = Vec::new(&env);
@@ -621,6 +668,20 @@ impl MultisigGovernance {
             env,
             proposer.clone(),
             SignerChangeKind::SetQuorum(quorum_min),
+            proposer,
+        )
+    }
+
+    /// Propose a new proposal TTL through the standard signer-change vote.
+    pub fn propose_ttl_change(
+        env: Env,
+        proposer: Address,
+        ttl_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::propose_signer_change(
+            env,
+            proposer.clone(),
+            SignerChangeKind::SetTtl(ttl_seconds),
             proposer,
         )
     }
@@ -701,6 +762,9 @@ impl MultisigGovernance {
                         .persistent()
                         .set(&DataKey::QuorumMin, new_quorum_min);
                 }
+                SignerChangeKind::SetTtl(new_ttl) => {
+                    env.storage().persistent().set(&DataKey::Ttl, new_ttl);
+                }
             }
 
             if matches!(&proposal.kind, SignerChangeKind::Add | SignerChangeKind::Remove) {
@@ -748,6 +812,13 @@ impl MultisigGovernance {
         env.storage()
             .persistent()
             .get(&DataKey::Signers)
+            .ok_or(Error::NotInitialized)
+    }
+
+    pub fn get_ttl(env: Env) -> Result<u64, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Ttl)
             .ok_or(Error::NotInitialized)
     }
 

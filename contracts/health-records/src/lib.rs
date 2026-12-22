@@ -192,8 +192,12 @@ fn index_record_by_category(env: &Env, category: RecordCategory, record_id: u64)
     let mut ids: Vec<u64> = env.storage().persistent().get(&page_key).unwrap_or(Vec::new(env));
     ids.push_back(record_id);
     env.storage().persistent().set(&page_key, &ids);
+    ttl_config::extend_critical_ttl(env, &page_key);
     env.storage().persistent().set(&count_key, &(count + 1));
-    env.storage().persistent().set(&DataKey::RecordCategoryLoc(record_id), &(category, page));
+    ttl_config::extend_critical_ttl(env, &count_key);
+    let loc_key = DataKey::RecordCategoryLoc(record_id);
+    env.storage().persistent().set(&loc_key, &(category, page));
+    ttl_config::extend_critical_ttl(env, &loc_key);
 }
 
 /// #1120: append record ID to the patient's paged PatientRecords index.
@@ -205,7 +209,9 @@ fn index_record_by_patient(env: &Env, patient: &Address, record_id: u64) {
     let mut ids: Vec<u64> = env.storage().persistent().get(&page_key).unwrap_or(Vec::new(env));
     ids.push_back(record_id);
     env.storage().persistent().set(&page_key, &ids);
+    ttl_config::extend_critical_ttl(env, &page_key);
     env.storage().persistent().set(&count_key, &(count + 1));
+    ttl_config::extend_critical_ttl(env, &count_key);
 }
 
 /// #1120: true while `deregister_patient` is in progress for `patient`.
@@ -233,6 +239,7 @@ fn remove_record_from_category_index(env: &Env, category: RecordCategory, record
                     env.storage().persistent().remove(&page_key);
                 } else {
                     env.storage().persistent().set(&page_key, &filtered);
+                    ttl_config::extend_critical_ttl(env, &page_key);
                 }
             }
             env.storage().persistent().remove(&loc_key);
@@ -318,10 +325,9 @@ impl HealthRecords {
         if is_deregistering(&env, &patient) {
             return Err(Error::Deregistering);
         }
-        env.storage().persistent().set(
-            &DataKey::Consent(patient.clone(), provider.clone()),
-            &scope,
-        );
+        let consent_key = DataKey::Consent(patient.clone(), provider.clone());
+        env.storage().persistent().set(&consent_key, &scope);
+        ttl_config::extend_critical_ttl(&env, &consent_key);
 
         // #627: keep PatientProviders in sync so deregister_patient's consent
         // cleanup loop actually has providers to iterate over. Dedup on
@@ -335,6 +341,7 @@ impl HealthRecords {
         if !providers.iter().any(|p| p == provider) {
             providers.push_back(provider);
             env.storage().persistent().set(&idx_key, &providers);
+            ttl_config::extend_critical_ttl(&env, &idx_key);
         }
 
         Ok(())
@@ -368,6 +375,7 @@ impl HealthRecords {
                 }
             }
             env.storage().persistent().set(&idx_key, &remaining);
+            ttl_config::extend_critical_ttl(&env, &idx_key);
         }
 
         Ok(())
@@ -413,9 +421,9 @@ impl HealthRecords {
         Self::verify_and_increment_nonce(&env, &patient, patient_nonce)?;
 
         // Mark deregistration in progress so new writes are rejected.
-        env.storage()
-            .persistent()
-            .set(&DataKey::Deregistering(patient.clone()), &true);
+        let dereg_key = DataKey::Deregistering(patient.clone());
+        env.storage().persistent().set(&dereg_key, &true);
+        ttl_config::extend_critical_ttl(&env, &dereg_key);
 
         let mut budget = max_items.min(MAX_DEREGISTER_ITEMS);
 
@@ -435,6 +443,7 @@ impl HealthRecords {
             }
             if !remaining.is_empty() {
                 env.storage().persistent().set(&idx_key, &remaining);
+                ttl_config::extend_critical_ttl(&env, &idx_key);
                 return Ok(Self::remaining_items(&env, &patient));
             }
             env.storage().persistent().remove(&idx_key);
@@ -466,7 +475,9 @@ impl HealthRecords {
                 while v < rec.version {
                     if budget == 0 {
                         env.storage().persistent().set(&vcursor_key, &v);
+                        ttl_config::extend_critical_ttl(&env, &vcursor_key);
                         env.storage().persistent().set(&cursor_key, &cursor);
+                        ttl_config::extend_critical_ttl(&env, &cursor_key);
                         return Ok(Self::remaining_items(&env, &patient));
                     }
                     env.storage()
@@ -479,15 +490,18 @@ impl HealthRecords {
                 // 2b. Category index entry + location, then tombstone the record.
                 if budget < 2 {
                     env.storage().persistent().set(&vcursor_key, &v);
+                    ttl_config::extend_critical_ttl(&env, &vcursor_key);
                     env.storage().persistent().set(&cursor_key, &cursor);
+                    ttl_config::extend_critical_ttl(&env, &cursor_key);
                     return Ok(Self::remaining_items(&env, &patient));
                 }
                 remove_record_from_category_index(&env, rec.record_category, rec.record_id);
                 env.storage()
                     .persistent()
                     .remove(&DataKey::Record(rec.record_id));
+                let tombstone_key = DataKey::RecordTombstone(rec.record_id);
                 env.storage().persistent().set(
-                    &DataKey::RecordTombstone(rec.record_id),
+                    &tombstone_key,
                     &RecordTombstone {
                         record_id: rec.record_id,
                         integrity_hash: rec.integrity_hash,
@@ -495,6 +509,7 @@ impl HealthRecords {
                         erased_at: env.ledger().timestamp(),
                     },
                 );
+                ttl_config::extend_critical_ttl(&env, &tombstone_key);
                 budget -= 2;
                 env.storage().persistent().remove(&vcursor_key);
             }
@@ -502,6 +517,7 @@ impl HealthRecords {
             cursor += 1;
         }
         env.storage().persistent().set(&cursor_key, &cursor);
+        ttl_config::extend_critical_ttl(&env, &cursor_key);
 
         // 3. PatientRecords pages + count.
         let pages = count.div_ceil(page_size) as u32;
@@ -541,18 +557,20 @@ impl HealthRecords {
     ) -> Result<Vec<u64>, Error> {
         validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
         patient.require_auth();
+        let key = DataKey::PatientRecords(patient, page);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         Ok(env
             .storage()
             .persistent()
-            .get(&DataKey::PatientRecords(patient, page))
+            .get(&key)
             .unwrap_or(Vec::new(&env)))
     }
 
     /// #1120: return the retention tombstone of an erased record, if any.
     pub fn get_record_tombstone(env: Env, record_id: u64) -> Option<RecordTombstone> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::RecordTombstone(record_id))
+        let key = DataKey::RecordTombstone(record_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        env.storage().persistent().get(&key)
     }
 
     /// Create a record. Uses consent-based write authorization matching create_records_batch:
@@ -621,9 +639,9 @@ impl HealthRecords {
             version: 1,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Record(record_id), &record);
+        let record_key = DataKey::Record(record_id);
+        env.storage().persistent().set(&record_key, &record);
+        ttl_config::extend_critical_ttl(&env, &record_key);
         index_record_by_category(&env, record_category, record_id);
 
         Ok(record_id)
@@ -658,6 +676,7 @@ impl HealthRecords {
         }
 
         let key = DataKey::CategoryIndex(category, page);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         Ok(env
             .storage()
             .persistent()
@@ -667,10 +686,9 @@ impl HealthRecords {
 
     /// Return total number of records indexed under a category.
     pub fn get_category_count(env: Env, category: RecordCategory) -> u64 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::CategoryCount(category))
-            .unwrap_or(0)
+        let key = DataKey::CategoryCount(category);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        env.storage().persistent().get(&key).unwrap_or(0)
     }
 
     /// Set an authorized analytics address that can query category indexes. Admin-only.
@@ -772,9 +790,9 @@ impl HealthRecords {
                 version: 1,
             };
 
-            env.storage()
-                .persistent()
-                .set(&DataKey::Record(record_id), &record);
+            let record_key = DataKey::Record(record_id);
+            env.storage().persistent().set(&record_key, &record);
+            ttl_config::extend_critical_ttl(&env, &record_key);
             index_record_by_category(&env, input.record_category, record_id);
             index_record_by_patient(&env, &input.patient, record_id);
 
@@ -789,10 +807,12 @@ impl HealthRecords {
         validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
+        let record_key = DataKey::Record(record_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
         let record: MedicalRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Record(record_id))
+            .get(&record_key)
             .ok_or(Error::RecordNotFound)?;
 
         if caller != record.patient {
@@ -817,8 +837,10 @@ impl HealthRecords {
         validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
+        let record_key = DataKey::Record(record_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
         let record: MedicalRecord =
-            match env.storage().persistent().get(&DataKey::Record(record_id)) {
+            match env.storage().persistent().get(&record_key) {
                 Some(r) => r,
                 None => return Ok(false),
             };

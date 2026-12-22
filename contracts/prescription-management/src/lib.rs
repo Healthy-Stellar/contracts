@@ -281,6 +281,9 @@ pub enum Error {
     AllergyCheckUnavailable = 32,
     /// Refill requested before the minimum interval since the last dispense has elapsed
     RefillTooSoon = 33,
+    /// Required contract configuration (e.g. the provider-registry address) has
+    /// not been set up yet; operations that depend on it fail closed (#954)
+    NotInitialized = 34,
 }
 
 #[contracttype]
@@ -641,9 +644,7 @@ impl PrescriptionContract {
     /// `provider_registry` at a contract whose `is_provider` always returns `true`.
     pub fn __constructor(env: Env, admin: Address, provider_registry: Address) {
         env.storage().persistent().set(&DataKey::Admin, &admin);
-        env.storage()
-            .persistent()
-            .set(&DataKey::ProviderRegistry, &provider_registry);
+        set_provider_registry_addr(&env, &provider_registry);
         env.storage()
             .persistent()
             .set(&DataKey::RegistryAdmin, &admin);
@@ -663,9 +664,7 @@ impl PrescriptionContract {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         require_admin(&env, &admin)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::ProviderRegistry, &provider_registry);
+        set_provider_registry_addr(&env, &provider_registry);
         Ok(())
     }
 
@@ -853,11 +852,7 @@ impl PrescriptionContract {
             return Err(Error::AllergyBypassRequiresAdmin);
         }
 
-        if let Some(registry_addr) = env
-            .storage()
-            .persistent()
-            .get::<_, Address>(&DataKey::ProviderRegistry)
-        {
+        if let Some(registry_addr) = get_provider_registry_addr(&env) {
             let client = ProviderRegistryClient::new(&env, &registry_addr);
             if !client.is_provider(&provider) {
                 return Err(Error::ProviderNotRegistered);
@@ -2188,11 +2183,7 @@ fn require_phi_access(env: &Env, requester: &Address, patient_id: &Address) -> R
         return Ok(());
     }
 
-    if let Some(registry_addr) = env
-        .storage()
-        .persistent()
-        .get::<_, Address>(&DataKey::ProviderRegistry)
-    {
+    if let Some(registry_addr) = get_provider_registry_addr(env) {
         let client = ProviderRegistryClient::new(env, &registry_addr);
         if client.is_provider(requester) {
             return Ok(());
@@ -2202,16 +2193,31 @@ fn require_phi_access(env: &Env, requester: &Address, patient_id: &Address) -> R
     Err(Error::Unauthorized)
 }
 
+/// Persist the provider-registry address and bump its persistent TTL so the
+/// pointer cannot silently expire and brick provider verification.
+fn set_provider_registry_addr(env: &Env, registry_addr: &Address) {
+    let key = DataKey::ProviderRegistry;
+    env.storage().persistent().set(&key, registry_addr);
+    extend_persistent_ttl(env, &key);
+}
+
+/// Read the configured provider-registry address, bumping its persistent TTL
+/// on access so the pointer stays alive for the lifetime of the contract.
+fn get_provider_registry_addr(env: &Env) -> Option<Address> {
+    let key = DataKey::ProviderRegistry;
+    let addr: Option<Address> = env.storage().persistent().get(&key);
+    if addr.is_some() {
+        extend_persistent_ttl(env, &key);
+    }
+    addr
+}
+
 /// Fail-closed provider-registry check: the provider-registry must be
 /// configured *and* must recognize `provider` as a registered provider.
-/// An unconfigured registry is an error (`NotInitialized`) rather than a free
-/// pass, so nobody can prescribe before the registry is set up (#954).
+/// An unconfigured registry is an error (`Error::NotInitialized`) rather than
+/// a free pass, so nobody can prescribe before the registry is set up (#954).
 fn require_registered_provider(env: &Env, provider: &Address) -> Result<(), Error> {
-    let registry_addr: Address = env
-        .storage()
-        .persistent()
-        .get(&DataKey::ProviderRegistry)
-        .ok_or(Error::NotInitialized)?;
+    let registry_addr: Address = get_provider_registry_addr(env).ok_or(Error::NotInitialized)?;
     let client = ProviderRegistryClient::new(env, &registry_addr);
     if !client.is_provider(provider) {
         return Err(Error::ProviderNotRegistered);
