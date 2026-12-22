@@ -288,3 +288,210 @@ fn test_set_provider_registry_requires_admin() {
     let res = client.try_set_provider_registry(&attacker, &attacker_registry);
     assert!(res.is_err());
 }
+
+#[test]
+fn test_get_referral_authorization() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ReferralContract, ());
+    let client = ReferralContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let referring_provider = Address::generate(&env);
+    let patient_id = Address::generate(&env);
+    let referred_to = Address::generate(&env);
+
+    let pr_client = setup_provider_registry(&env, &admin, &contract_id);
+    register_provider(&env, &pr_client, &admin, &referring_provider);
+    register_provider(&env, &pr_client, &admin, &referred_to);
+
+    let referral_id = client.create_referral(
+        &referring_provider,
+        &patient_id,
+        &referred_to,
+        &Symbol::new(&env, "Ortho"),
+        &BytesN::from_array(&env, &[7; 32]),
+        &Symbol::new(&env, "Routine"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &Vec::new(&env),
+    );
+
+    // The patient, the referring provider and the receiving provider can read it.
+    let from_patient = client.get_referral(&patient_id, &referral_id);
+    let from_referring = client.get_referral(&referring_provider, &referral_id);
+    let from_receiving = client.get_referral(&referred_to, &referral_id);
+    assert_eq!(from_patient.id, referral_id);
+    assert_eq!(from_referring.id, referral_id);
+    assert_eq!(from_receiving.id, referral_id);
+
+    // A fourth address is denied.
+    let outsider = Address::generate(&env);
+    let res = client.try_get_referral(&outsider, &referral_id);
+    assert_eq!(res, Err(Ok(Error::NotAuthorized)));
+}
+
+#[test]
+fn test_referral_indexes_paging_in_creation_order() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ReferralContract, ());
+    let client = ReferralContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let referring_provider = Address::generate(&env);
+    let patient_id = Address::generate(&env);
+    let referred_to = Address::generate(&env);
+
+    let pr_client = setup_provider_registry(&env, &admin, &contract_id);
+    register_provider(&env, &pr_client, &admin, &referring_provider);
+    register_provider(&env, &pr_client, &admin, &referred_to);
+
+    let mut created = Vec::new(&env);
+    for _ in 0..5 {
+        let id = client.create_referral(
+            &referring_provider,
+            &patient_id,
+            &referred_to,
+            &Symbol::new(&env, "Ortho"),
+            &BytesN::from_array(&env, &[7; 32]),
+            &Symbol::new(&env, "Routine"),
+            &BytesN::from_array(&env, &[1; 32]),
+            &Vec::new(&env),
+        );
+        created.push_back(id);
+    }
+
+    // Provider index: page 0 of size 2, then page 1 of size 2, then page 2.
+    let page0 = client.get_referrals_for_provider(&referred_to, &0, &2);
+    assert_eq!(page0.len(), 2);
+    assert_eq!(page0.get(0).unwrap(), created.get(0).unwrap());
+    assert_eq!(page0.get(1).unwrap(), created.get(1).unwrap());
+
+    let page1 = client.get_referrals_for_provider(&referred_to, &1, &2);
+    assert_eq!(page1.len(), 2);
+    assert_eq!(page1.get(0).unwrap(), created.get(2).unwrap());
+    assert_eq!(page1.get(1).unwrap(), created.get(3).unwrap());
+
+    let page2 = client.get_referrals_for_provider(&referred_to, &2, &2);
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2.get(0).unwrap(), created.get(4).unwrap());
+
+    // Patient index returns the same referrals in creation order.
+    let patient_page = client.get_referrals_for_patient(&patient_id, &0, &10);
+    assert_eq!(patient_page.len(), 5);
+    for i in 0..5 {
+        assert_eq!(patient_page.get(i).unwrap(), created.get(i).unwrap());
+    }
+}
+
+#[test]
+fn test_complete_referral_cannot_be_repeated() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ReferralContract, ());
+    let client = ReferralContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let referring_provider = Address::generate(&env);
+    let patient_id = Address::generate(&env);
+    let referred_to = Address::generate(&env);
+
+    let pr_client = setup_provider_registry(&env, &admin, &contract_id);
+    register_provider(&env, &pr_client, &admin, &referring_provider);
+    register_provider(&env, &pr_client, &admin, &referred_to);
+
+    let referral_id = client.create_referral(
+        &referring_provider,
+        &patient_id,
+        &referred_to,
+        &Symbol::new(&env, "Ortho"),
+        &BytesN::from_array(&env, &[7; 32]),
+        &Symbol::new(&env, "Routine"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &Vec::new(&env),
+    );
+
+    client.accept_referral(&referral_id, &referred_to, &None);
+
+    let consultation_summary_hash = BytesN::from_array(&env, &[3; 32]);
+    let recommendations_hash = BytesN::from_array(&env, &[4; 32]);
+    client.complete_referral(
+        &referral_id,
+        &referred_to,
+        &consultation_summary_hash,
+        &recommendations_hash,
+        &true,
+    );
+
+    let completed_at = client.get_referral(&patient_id, &referral_id).completed_at;
+    assert!(completed_at.is_some());
+
+    // A second completion must be rejected and must not overwrite completed_at.
+    let res = client.try_complete_referral(
+        &referral_id,
+        &referred_to,
+        &BytesN::from_array(&env, &[5; 32]),
+        &BytesN::from_array(&env, &[6; 32]),
+        &false,
+    );
+    assert_eq!(res, Err(Ok(Error::InvalidStatusTransition)));
+    assert_eq!(
+        client.get_referral(&patient_id, &referral_id).completed_at,
+        completed_at
+    );
+}
+
+#[test]
+fn test_referral_events_contain_only_hashes_and_ids() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ReferralContract, ());
+    let client = ReferralContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let referring_provider = Address::generate(&env);
+    let patient_id = Address::generate(&env);
+    let referred_to = Address::generate(&env);
+
+    let pr_client = setup_provider_registry(&env, &admin, &contract_id);
+    register_provider(&env, &pr_client, &admin, &referring_provider);
+    register_provider(&env, &pr_client, &admin, &referred_to);
+
+    let referral_id = client.create_referral(
+        &referring_provider,
+        &patient_id,
+        &referred_to,
+        &Symbol::new(&env, "Ortho"),
+        &BytesN::from_array(&env, &[7; 32]),
+        &Symbol::new(&env, "Routine"),
+        &BytesN::from_array(&env, &[1; 32]),
+        &Vec::new(&env),
+    );
+
+    client.accept_referral(&referral_id, &referred_to, &None);
+    client.complete_referral(
+        &referral_id,
+        &referred_to,
+        &BytesN::from_array(&env, &[3; 32]),
+        &BytesN::from_array(&env, &[4; 32]),
+        &true,
+    );
+
+    // Inspect every emitted event and assert no plaintext clinical payload
+    // (String / Vec<String>) is present.
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    for event in events.iter() {
+        let (_contract, _topics, data) = event;
+        let encoded = format!("{:?}", data);
+        assert!(
+            !encoded.contains("String("),
+            "event data must not contain plaintext String payload: {}",
+            encoded
+        );
+    }
+}

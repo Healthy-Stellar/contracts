@@ -145,7 +145,9 @@ impl NftBadgesContract {
         }
         Self::validate_string(&badge_type, MAX_BADGE_TYPE_LEN)?;
 
-        env.storage().persistent().set(&DataKey::AllowedBadgeType(badge_type.clone()), &true);
+        let type_key = DataKey::AllowedBadgeType(badge_type.clone());
+        env.storage().persistent().set(&type_key, &true);
+        ttl_config::extend_critical_ttl(&env, &type_key);
 
         env.events().publish(
             (symbol_short!("TYPEADD"), admin),
@@ -175,8 +177,10 @@ impl NftBadgesContract {
 
     /// Returns true if `badge_type` is on the admin-managed allow-list.
     pub fn is_allowed_badge_type(env: Env, badge_type: String) -> bool {
+        let key = DataKey::AllowedBadgeType(badge_type);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         env.storage().persistent()
-            .get::<_, bool>(&DataKey::AllowedBadgeType(badge_type))
+            .get::<_, bool>(&key)
             .unwrap_or(false)
     }
 
@@ -244,15 +248,18 @@ impl NftBadgesContract {
             revoked_reason: None,
         };
 
-        env.storage().persistent().set(&DataKey::Badge(id), &badge);
+        let badge_key = DataKey::Badge(id);
+        env.storage().persistent().set(&badge_key, &badge);
+        ttl_config::extend_critical_ttl(&env, &badge_key);
 
         badges.push_back(id);
-        env.storage().persistent().set(&DataKey::OwnerBadges(recipient.clone()), &badges);
+        let owner_key = DataKey::OwnerBadges(recipient.clone());
+        env.storage().persistent().set(&owner_key, &badges);
+        ttl_config::extend_critical_ttl(&env, &owner_key);
 
-        env.storage().persistent().set(
-            &DataKey::ActiveBadge(recipient.clone(), badge_type.clone()),
-            &id,
-        );
+        let active_key = DataKey::ActiveBadge(recipient.clone(), badge_type.clone());
+        env.storage().persistent().set(&active_key, &id);
+        ttl_config::extend_critical_ttl(&env, &active_key);
 
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
 
@@ -298,7 +305,9 @@ impl NftBadgesContract {
 
         badge.revoked = true;
         badge.revoked_reason = Some(reason.clone());
-        env.storage().persistent().set(&DataKey::Badge(badge_id), &badge);
+        let badge_key = DataKey::Badge(badge_id);
+        env.storage().persistent().set(&badge_key, &badge);
+        ttl_config::extend_critical_ttl(&env, &badge_key);
 
         env.events().publish(
             (symbol_short!("REVOKE"), badge.recipient),
@@ -308,14 +317,18 @@ impl NftBadgesContract {
     }
 
     pub fn get_badge(env: Env, id: u64) -> Result<BadgeMetadata, Error> {
+        let key = DataKey::Badge(id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         env.storage().persistent()
-            .get(&DataKey::Badge(id))
+            .get(&key)
             .ok_or(Error::BadgeNotFound)
     }
 
     /// Returns true if the badge exists and has not been revoked.
     pub fn is_valid(env: Env, id: u64) -> bool {
-        match env.storage().persistent().get::<_, BadgeMetadata>(&DataKey::Badge(id)) {
+        let key = DataKey::Badge(id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        match env.storage().persistent().get::<_, BadgeMetadata>(&key) {
             Some(badge) => !badge.revoked,
             None => false,
         }
@@ -323,8 +336,9 @@ impl NftBadgesContract {
 
     /// Returns true if `owner` holds a non-revoked badge of `badge_type`.
     pub fn has_active_badge(env: Env, owner: Address, badge_type: String) -> bool {
-        env.storage().persistent()
-            .has(&DataKey::ActiveBadge(owner, badge_type))
+        let key = DataKey::ActiveBadge(owner, badge_type);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        env.storage().persistent().has(&key)
     }
 
     /// Returns all badge ids ever issued to `owner`, including revoked ones.
@@ -333,8 +347,10 @@ impl NftBadgesContract {
     /// use `is_valid(id)` or `has_active_badge(owner, badge_type)` instead.
     pub fn badges_of(env: Env, owner: Address) -> Vec<u64> {
         ttl_config::extend_instance_ttl(&env);
+        let key = DataKey::OwnerBadges(owner);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         env.storage().persistent()
-            .get(&DataKey::OwnerBadges(owner))
+            .get(&key)
             .unwrap_or_else(|| Vec::new(&env))
     }
 

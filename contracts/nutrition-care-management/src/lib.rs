@@ -94,6 +94,8 @@ impl NutritionCareContract {
 
         save_assessment(&env, &assessment);
         add_patient_assessment(&env, &patient_id, assessment_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Assessment(assessment_id));
+        ttl_config::extend_critical_ttl(&env, &DataKey::PatientAssessments(patient_id.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "assessment_created"),),
@@ -184,6 +186,7 @@ impl NutritionCareContract {
         };
 
         save_computed_needs(&env, &computed);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ComputedNeeds(assessment_id));
 
         env.events()
             .publish((Symbol::new(&env, "needs_calculated"),), (assessment_id,));
@@ -224,11 +227,13 @@ impl NutritionCareContract {
         };
 
         save_care_plan(&env, &plan);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CarePlan(care_plan_id));
 
         // Initialize plan version to 1 (#393)
         env.storage()
             .persistent()
             .set(&DataKey::PlanVersion(care_plan_id), &1u64);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PlanVersion(care_plan_id));
 
         // Authorize the creating dietitian and the patient (#393)
         add_authorized_provider(&env, care_plan_id, &dietitian_id);
@@ -308,6 +313,8 @@ impl NutritionCareContract {
 
         save_diet_order(&env, &order);
         add_patient_diet_order(&env, &patient_id, order_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::DietOrder(order_id));
+        ttl_config::extend_critical_ttl(&env, &DataKey::PatientDietOrders(patient_id.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "diet_order_placed"),),
@@ -428,6 +435,7 @@ impl NutritionCareContract {
         if !exists {
             list.push_back(medication);
             env.storage().persistent().set(&key, &list);
+            ttl_config::extend_operational_ttl(&env, &key);
         }
 
         Ok(())
@@ -465,6 +473,7 @@ impl NutritionCareContract {
             }
         }
         env.storage().persistent().set(&key, &new_list);
+        ttl_config::extend_operational_ttl(&env, &key);
 
         Ok(())
     }
@@ -504,6 +513,7 @@ impl NutritionCareContract {
         };
 
         append_intervention(&env, care_plan_id, &entry);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Interventions(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "intervention_documented"),),
@@ -539,6 +549,7 @@ impl NutritionCareContract {
         };
 
         append_food_intake(&env, &patient_id, &record);
+        ttl_config::extend_critical_ttl(&env, &DataKey::FoodIntake(patient_id.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "food_intake_tracked"),),
@@ -574,6 +585,7 @@ impl NutritionCareContract {
         };
 
         append_weight_entry(&env, &patient_id, &entry);
+        ttl_config::extend_critical_ttl(&env, &DataKey::WeightHistory(patient_id.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "weight_recorded"),),
@@ -637,6 +649,7 @@ impl NutritionCareContract {
         };
 
         save_malnutrition_screening(&env, &screening);
+        ttl_config::extend_operational_ttl(&env, &DataKey::MalnutritionScreening(assessment_id));
 
         env.events().publish(
             (Symbol::new(&env, "malnutrition_risk_assessed"),),
@@ -678,6 +691,7 @@ impl NutritionCareContract {
         };
 
         append_supplement(&env, care_plan_id, &rec);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Supplements(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "supplement_recommended"),),
@@ -725,6 +739,7 @@ impl NutritionCareContract {
         };
 
         save_outcome_evaluation(&env, &evaluation);
+        ttl_config::extend_critical_ttl(&env, &DataKey::OutcomeEvaluation(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "outcomes_evaluated"),),
@@ -811,6 +826,8 @@ impl NutritionCareContract {
 
         save_clinical_outcome(&env, &outcome);
         append_plan_outcome(&env, care_plan_id, outcome_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ClinicalOutcome(outcome_id));
+        ttl_config::extend_critical_ttl(&env, &DataKey::PlanOutcomes(care_plan_id));
 
         // Track per-patient for paginated history (#566)
         let assessment_id = load_care_plan(&env, care_plan_id)
@@ -818,6 +835,10 @@ impl NutritionCareContract {
             .assessment_id;
         if let Some(assessment) = load_assessment(&env, assessment_id) {
             append_patient_outcome(&env, &assessment.patient_id, outcome_id);
+            ttl_config::extend_critical_ttl(
+                &env,
+                &DataKey::PatientOutcomes(assessment.patient_id.clone()),
+            );
         }
 
         // Emit event
@@ -860,6 +881,7 @@ impl NutritionCareContract {
         }
 
         increment_plan_version(&env, care_plan_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PlanVersion(care_plan_id));
         let new_version = get_plan_version(&env, care_plan_id);
 
         env.events().publish(
@@ -893,6 +915,7 @@ impl NutritionCareContract {
         }
 
         add_authorized_provider(&env, care_plan_id, &provider_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AuthorizedProviders(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "provider_authorized"),),
@@ -908,36 +931,46 @@ impl NutritionCareContract {
 
     /// Retrieve a stored nutrition assessment.
     pub fn get_assessment(env: Env, assessment_id: u64) -> Result<NutritionAssessment, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Assessment(assessment_id));
         load_assessment(&env, assessment_id).ok_or(Error::AssessmentNotFound)
     }
 
     /// Retrieve the computed nutritional needs for an assessment.
     pub fn get_nutritional_needs(env: Env, assessment_id: u64) -> Result<ComputedNeeds, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ComputedNeeds(assessment_id));
         load_computed_needs(&env, assessment_id).ok_or(Error::AssessmentNotFound)
     }
 
     /// Retrieve a nutrition care plan.
     pub fn get_care_plan(env: Env, care_plan_id: u64) -> Result<NutritionCarePlan, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::CarePlan(care_plan_id));
         load_care_plan(&env, care_plan_id).ok_or(Error::CarePlanNotFound)
     }
 
     /// Retrieve a therapeutic diet order.
     pub fn get_diet_order(env: Env, order_id: u64) -> Result<DietOrder, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::DietOrder(order_id));
         load_diet_order(&env, order_id).ok_or(Error::DietOrderNotFound)
     }
 
     /// Retrieve all documented interventions for a care plan.
     pub fn get_interventions(env: Env, care_plan_id: u64) -> Vec<NutritionIntervention> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Interventions(care_plan_id));
         load_interventions(&env, care_plan_id)
     }
 
     /// Retrieve the food-intake history for a patient.
     pub fn get_food_intake(env: Env, patient_id: Address) -> Vec<FoodIntakeRecord> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::FoodIntake(patient_id.clone()));
         load_food_intake(&env, &patient_id)
     }
 
     /// Retrieve the weight-trend history for a patient.
     pub fn get_weight_history(env: Env, patient_id: Address) -> Vec<WeightEntry> {
+        ttl_config::extend_critical_ttl_if_exists(
+            &env,
+            &DataKey::WeightHistory(patient_id.clone()),
+        );
         load_weight_history(&env, &patient_id)
     }
 
@@ -946,16 +979,22 @@ impl NutritionCareContract {
         env: Env,
         assessment_id: u64,
     ) -> Result<MalnutritionScreening, Error> {
+        ttl_config::extend_operational_ttl_if_exists(
+            &env,
+            &DataKey::MalnutritionScreening(assessment_id),
+        );
         load_malnutrition_screening(&env, assessment_id).ok_or(Error::AssessmentNotFound)
     }
 
     /// Retrieve all supplement recommendations for a care plan.
     pub fn get_supplements(env: Env, care_plan_id: u64) -> Vec<SupplementRecommendation> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Supplements(care_plan_id));
         load_supplements(&env, care_plan_id)
     }
 
     /// Retrieve the latest outcome evaluation for a care plan.
     pub fn get_outcome_evaluation(env: Env, care_plan_id: u64) -> Result<OutcomeEvaluation, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::OutcomeEvaluation(care_plan_id));
         load_outcome_evaluation(&env, care_plan_id).ok_or(Error::CarePlanNotFound)
     }
 
@@ -963,10 +1002,12 @@ impl NutritionCareContract {
     ///
     /// Returns outcomes in chronologically ordered sequence (by recorded_at).
     pub fn get_plan_outcomes(env: Env, care_plan_id: u64) -> Vec<ClinicalOutcome> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PlanOutcomes(care_plan_id));
         let outcome_ids = load_plan_outcomes(&env, care_plan_id);
         let mut outcomes = Vec::new(&env);
 
         for id in outcome_ids.iter() {
+            ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ClinicalOutcome(id));
             if let Some(outcome) = load_clinical_outcome(&env, id) {
                 outcomes.push_back(outcome);
             }
@@ -977,16 +1018,22 @@ impl NutritionCareContract {
 
     /// Retrieve a specific clinical outcome by ID (#393).
     pub fn get_clinical_outcome(env: Env, outcome_id: u64) -> Result<ClinicalOutcome, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::ClinicalOutcome(outcome_id));
         load_clinical_outcome(&env, outcome_id).ok_or(Error::OutcomeNotFound)
     }
 
     /// Get the current version of a care plan (#393).
     pub fn get_plan_version(env: Env, care_plan_id: u64) -> u64 {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PlanVersion(care_plan_id));
         get_plan_version(&env, care_plan_id)
     }
 
     /// Check if a provider is authorized to record outcomes for a care plan (#393).
     pub fn is_provider_authorized(env: Env, care_plan_id: u64, provider_id: Address) -> bool {
+        ttl_config::extend_critical_ttl_if_exists(
+            &env,
+            &DataKey::AuthorizedProviders(care_plan_id),
+        );
         is_provider_authorized(&env, care_plan_id, &provider_id)
     }
 
@@ -1004,6 +1051,7 @@ impl NutritionCareContract {
         page_size: u32,
     ) -> OutcomePageResult {
         let page_size = page_size.min(OUTCOME_MAX_PAGE_SIZE).max(1);
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PatientOutcomes(patient.clone()));
         let all_ids = load_patient_outcome_ids(&env, &patient);
         let total = all_ids.len();
         let start = page.saturating_mul(page_size);
@@ -1081,6 +1129,7 @@ impl NutritionCareContract {
         }
 
         save_outcome_care_plan_link(&env, outcome_id, care_plan_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::OutcomeCarePlanLink(outcome_id));
 
         env.events().publish(
             (Symbol::new(&env, "outcome_linked_to_care_plan"),),

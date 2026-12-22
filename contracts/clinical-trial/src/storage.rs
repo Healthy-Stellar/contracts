@@ -1,4 +1,5 @@
 use shared::counters::safe_increment;
+use shared::ttl_config;
 use soroban_sdk::{Address, BytesN, Env, Vec};
 
 use crate::{
@@ -26,11 +27,13 @@ pub fn get_next_event_id(env: &Env) -> u64 {
 pub fn save_trial(env: &Env, trial: &ClinicalTrial) {
     let key = DataKey::Trial(trial.trial_record_id);
     env.storage().persistent().set(&key, trial);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get a clinical trial record by ID
 pub fn get_trial(env: &Env, trial_record_id: u64) -> Result<ClinicalTrial, Error> {
     let key = DataKey::Trial(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
         .get(&key)
@@ -41,11 +44,13 @@ pub fn get_trial(env: &Env, trial_record_id: u64) -> Result<ClinicalTrial, Error
 pub fn save_criteria(env: &Env, criteria: &EligibilityCriteria) {
     let key = DataKey::Criteria(criteria.trial_record_id);
     env.storage().persistent().set(&key, criteria);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get eligibility criteria for a trial
 pub fn get_criteria(env: &Env, trial_record_id: u64) -> Result<EligibilityCriteria, Error> {
     let key = DataKey::Criteria(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
         .get(&key)
@@ -56,11 +61,13 @@ pub fn get_criteria(env: &Env, trial_record_id: u64) -> Result<EligibilityCriter
 pub fn save_enrollment(env: &Env, enrollment: &ParticipantEnrollment) {
     let key = DataKey::Enrollment(enrollment.enrollment_id);
     env.storage().persistent().set(&key, enrollment);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get a participant enrollment record by ID
 pub fn get_enrollment(env: &Env, enrollment_id: u64) -> Result<ParticipantEnrollment, Error> {
     let key = DataKey::Enrollment(enrollment_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
         .get(&key)
@@ -78,11 +85,13 @@ pub fn add_trial_enrollment(env: &Env, trial_record_id: u64, enrollment_id: u64)
 
     enrollments.push_back(enrollment_id);
     env.storage().persistent().set(&key, &enrollments);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get all enrollment IDs for a trial
 pub fn get_trial_enrollments(env: &Env, trial_record_id: u64) -> Vec<u64> {
     let key = DataKey::TrialEnrollments(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
         .get(&key)
@@ -100,12 +109,14 @@ pub fn add_patient_enrollment(env: &Env, patient_id: &Address, enrollment_id: u6
 
     enrollments.push_back(enrollment_id);
     env.storage().persistent().set(&key, &enrollments);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Save a study visit record
 pub fn save_study_visit(env: &Env, visit: &StudyVisit) {
     let key = DataKey::StudyVisit(visit.enrollment_id, visit.visit_number);
     env.storage().persistent().set(&key, visit);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get a study visit record
@@ -115,6 +126,7 @@ pub fn get_study_visit(
     visit_number: u32,
 ) -> Result<StudyVisit, Error> {
     let key = DataKey::StudyVisit(enrollment_id, visit_number);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
         .get(&key)
@@ -125,11 +137,13 @@ pub fn get_study_visit(
 pub fn save_adverse_event(env: &Env, event: &AdverseEventReport) {
     let key = DataKey::AdverseEvent(event.event_id);
     env.storage().persistent().set(&key, event);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get an adverse event report
 pub fn get_adverse_event(env: &Env, event_id: u64) -> Result<AdverseEventReport, Error> {
     let key = DataKey::AdverseEvent(event_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
         .get(&key)
@@ -141,6 +155,7 @@ pub fn save_protocol_deviation(env: &Env, enrollment_id: u64, deviation: &Protoc
     let deviation_count = get_deviation_count(env, enrollment_id);
     let key = DataKey::ProtocolDeviation(enrollment_id, deviation_count);
     env.storage().persistent().set(&key, deviation);
+    ttl_config::extend_critical_ttl(env, &key);
     increment_deviation_count(env, enrollment_id);
 }
 
@@ -158,6 +173,7 @@ fn increment_deviation_count(env: &Env, enrollment_id: u64) {
     let count = get_deviation_count(env, enrollment_id);
     let key = DataKey::ProtocolDeviation(enrollment_id, u64::MAX);
     env.storage().persistent().set(&key, &(count + 1));
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Save a safety report
@@ -165,6 +181,7 @@ pub fn save_safety_report(env: &Env, trial_record_id: u64, report: &SafetyReport
     let report_count = get_safety_report_count(env, trial_record_id);
     let key = DataKey::SafetyReport(trial_record_id, report_count);
     env.storage().persistent().set(&key, report);
+    ttl_config::extend_critical_ttl(env, &key);
     increment_safety_report_count(env, trial_record_id);
 }
 
@@ -182,34 +199,74 @@ fn increment_safety_report_count(env: &Env, trial_record_id: u64) {
     let count = get_safety_report_count(env, trial_record_id);
     let key = DataKey::SafetyReport(trial_record_id, u64::MAX);
     env.storage().persistent().set(&key, &(count + 1));
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Save DSMB member list for a trial
 pub fn save_dsmb_members(env: &Env, trial_record_id: u64, members: &Vec<Address>) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::DsmBoard(trial_record_id), members);
+    let key = DataKey::DsmBoard(trial_record_id);
+    env.storage().persistent().set(&key, members);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get DSMB member list for a trial
 pub fn get_dsmb_members(env: &Env, trial_record_id: u64) -> Option<Vec<Address>> {
-    env.storage()
-        .persistent()
-        .get(&DataKey::DsmBoard(trial_record_id))
+    let key = DataKey::DsmBoard(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
 }
 
 /// Save a safety-halt proposal
 pub fn save_safety_halt(env: &Env, proposal: &SafetyHaltProposal) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::SafetyHalt(proposal.trial_record_id), proposal);
+    let key = DataKey::SafetyHalt(proposal.trial_record_id);
+    env.storage().persistent().set(&key, proposal);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get the current safety-halt proposal for a trial
 pub fn get_safety_halt(env: &Env, trial_record_id: u64) -> Option<SafetyHaltProposal> {
+    let key = DataKey::SafetyHalt(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
+}
+
+/// Save a resume proposal (Suspended -> Active) for a trial
+pub fn save_resume_proposal(env: &Env, proposal: &SafetyHaltProposal) {
+    let key = DataKey::ResumeProposal(proposal.trial_record_id);
+    env.storage().persistent().set(&key, proposal);
+    ttl_config::extend_critical_ttl(env, &key);
+}
+
+/// Get the current resume proposal for a trial
+pub fn get_resume_proposal(env: &Env, trial_record_id: u64) -> Option<SafetyHaltProposal> {
+    let key = DataKey::ResumeProposal(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
+}
+
+/// Save the DSMB member snapshot captured when a halt proposal was opened.
+///
+/// The snapshot freezes the voting membership for the lifetime of the
+/// proposal so that later board changes cannot alter the threshold under
+/// an in-flight vote.
+pub fn save_dsmb_snapshot(env: &Env, trial_record_id: u64, members: &Vec<Address>) {
+    let key = DataKey::DsmbSnapshot(trial_record_id);
+    env.storage().persistent().set(&key, members);
+    ttl_config::extend_critical_ttl(env, &key);
+}
+
+/// Get the DSMB member snapshot for a trial, if one was captured.
+pub fn get_dsmb_snapshot(env: &Env, trial_record_id: u64) -> Option<Vec<Address>> {
+    let key = DataKey::DsmbSnapshot(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
+}
+
+/// Clear the DSMB member snapshot for a trial.
+pub fn clear_dsmb_snapshot(env: &Env, trial_record_id: u64) {
     env.storage()
         .persistent()
-        .get(&DataKey::SafetyHalt(trial_record_id))
+        .remove(&DataKey::DsmbSnapshot(trial_record_id));
 }
 
 /// Check if patient is already enrolled in trial
@@ -235,16 +292,16 @@ pub fn check_duplicate_enrollment(
 
 /// Save a site record for a trial.
 pub fn save_site(env: &Env, site: &crate::Site) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::Site(site.trial_record_id, site.site_id), site);
+    let key = DataKey::Site(site.trial_record_id, site.site_id);
+    env.storage().persistent().set(&key, site);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get a site record.
 pub fn get_site(env: &Env, trial_record_id: u64, site_id: u64) -> Option<crate::Site> {
-    env.storage()
-        .persistent()
-        .get(&DataKey::Site(trial_record_id, site_id))
+    let key = DataKey::Site(trial_record_id, site_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
 }
 
 /// Get the next site ID for a trial and increment the counter.
@@ -265,6 +322,7 @@ pub fn add_trial_site(env: &Env, trial_record_id: u64, site_id: u64) {
         .unwrap_or(Vec::new(env));
     sites.push_back(site_id);
     env.storage().persistent().set(&key, &sites);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Append a protocol amendment record to the trial's amendment log (#485).
@@ -277,26 +335,29 @@ pub fn append_amendment(env: &Env, amendment: &ProtocolAmendment) {
         .unwrap_or(Vec::new(env));
     log.push_back(amendment.clone());
     env.storage().persistent().set(&key, &log);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Return the full amendment history for a trial (#485).
 pub fn get_amendment_log(env: &Env, trial_record_id: u64) -> Vec<ProtocolAmendment> {
+    let key = DataKey::AmendmentLog(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&DataKey::AmendmentLog(trial_record_id))
+        .get(&key)
         .unwrap_or(Vec::new(env))
 }
 
 /// Set the current informed-consent document hash for a trial.
 pub fn set_consent_version(env: &Env, trial_record_id: u64, consent_hash: &BytesN<32>) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::ConsentVersion(trial_record_id), consent_hash);
+    let key = DataKey::ConsentVersion(trial_record_id);
+    env.storage().persistent().set(&key, consent_hash);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 /// Get the current informed-consent document hash for a trial, if one has been set.
 pub fn get_consent_version(env: &Env, trial_record_id: u64) -> Option<BytesN<32>> {
-    env.storage()
-        .persistent()
-        .get(&DataKey::ConsentVersion(trial_record_id))
+    let key = DataKey::ConsentVersion(trial_record_id);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
 }

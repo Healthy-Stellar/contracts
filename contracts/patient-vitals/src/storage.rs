@@ -1,5 +1,6 @@
 use soroban_sdk::{contracttype, Address, Env, Vec};
 
+use crate::ttl_config;
 use crate::types::{VitalSigns, VitalType};
 
 /// Per-vital running accumulator: sum of all values seen and how many
@@ -84,10 +85,13 @@ pub fn update_aggregate(env: &Env, patient: &Address, day: u64, v: &VitalSigns) 
         .unwrap_or_default();
     agg.record(v);
     env.storage().persistent().set(&key, &agg);
+    ttl_config::extend_critical_ttl(env, &key);
 }
 
 pub fn get_aggregate(env: &Env, patient: &Address, day: u64) -> Option<DailyAggregate> {
-    env.storage().persistent().get(&(patient.clone(), day))
+    let key = (patient.clone(), day);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
+    env.storage().persistent().get(&key)
 }
 
 /// Index of device ids registered for a patient, so deregistration can
@@ -102,6 +106,7 @@ pub fn add_registered_device(env: &Env, patient: &Address, device_id: &Address) 
     if !devices.contains(device_id) {
         devices.push_back(device_id.clone());
         env.storage().persistent().set(&key, &devices);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 }
 
@@ -115,13 +120,16 @@ pub fn remove_registered_device(env: &Env, patient: &Address, device_id: &Addres
             }
         }
         env.storage().persistent().set(&key, &next);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 }
 
 pub fn get_registered_devices(env: &Env, patient: &Address) -> Vec<Address> {
+    let key = (patient.clone(),);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(patient.clone(),))
+        .get(&key)
         .unwrap_or_else(|| Vec::new(env))
 }
 
@@ -137,6 +145,7 @@ pub fn add_monitoring_vital(env: &Env, patient: &Address, vital: &VitalType) {
     if !vitals.contains(vital) {
         vitals.push_back(vital.clone());
         env.storage().persistent().set(&key, &vitals);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 }
 
@@ -150,13 +159,16 @@ pub fn remove_monitoring_vital(env: &Env, patient: &Address, vital: &VitalType) 
             }
         }
         env.storage().persistent().set(&key, &next);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 }
 
 pub fn get_monitoring_vitals(env: &Env, patient: &Address) -> Vec<VitalType> {
+    let key = (patient.clone(),);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(patient.clone(),))
+        .get(&key)
         .unwrap_or_else(|| Vec::new(env))
 }
 
@@ -188,12 +200,15 @@ pub fn append_raw_window(env: &Env, patient: &Address, day: u64, idx: u32) {
         if page.raw_indices.len() < WINDOW_PAGE_CAP {
             page.raw_indices.push_back(idx);
             env.storage().persistent().set(&key, &page);
+            ttl_config::extend_critical_ttl(env, &key);
             return;
         }
         page_no += 1;
+        let page_no_key = (patient.clone(), day);
         env.storage()
             .persistent()
-            .set(&(patient.clone(), day), &page_no);
+            .set(&page_no_key, &page_no);
+        ttl_config::extend_critical_ttl(env, &page_no_key);
     }
 }
 
@@ -210,36 +225,45 @@ pub fn append_agg_window(env: &Env, patient: &Address, day: u64, idx: u32) {
         if page.agg_indices.len() < WINDOW_PAGE_CAP {
             page.agg_indices.push_back(idx);
             env.storage().persistent().set(&key, &page);
+            ttl_config::extend_critical_ttl(env, &key);
             return;
         }
         page_no += 1;
+        let page_no_key = (patient.clone(), day);
         env.storage()
             .persistent()
-            .set(&(patient.clone(), day), &page_no);
+            .set(&page_no_key, &page_no);
+        ttl_config::extend_critical_ttl(env, &page_no_key);
     }
 }
 
 fn current_page_no(env: &Env, patient: &Address, day: u64) -> u32 {
+    let key = (patient.clone(), day);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get(&(patient.clone(), day))
+        .get(&key)
         .unwrap_or(0u32)
 }
 
 /// Read the raw window indices for a single day page.
 pub fn get_raw_page(env: &Env, patient: &Address, day: u64, page_no: u32) -> Vec<u32> {
+    let key = (patient.clone(), day, page_no);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get::<_, WindowPage>(&(patient.clone(), day, page_no))
+        .get::<_, WindowPage>(&key)
         .map(|p| p.raw_indices)
         .unwrap_or_else(|| Vec::new(env))
 }
 
 /// Read the aggregate window indices for a single day page.
 pub fn get_agg_page(env: &Env, patient: &Address, day: u64, page_no: u32) -> Vec<u32> {
+    let key = (patient.clone(), day, page_no);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     env.storage()
         .persistent()
-        .get::<_, WindowPage>(&(patient.clone(), day, page_no))
+        .get::<_, WindowPage>(&key)
         .map(|p| p.agg_indices)
         .unwrap_or_else(|| Vec::new(env))
 }
@@ -256,6 +280,7 @@ pub fn drain_window_page(
     max_windows: u32,
 ) -> Option<(u64, u32)> {
     let key = (patient.clone(), day, page_no);
+    ttl_config::extend_critical_ttl_if_exists(env, &key);
     let page: WindowPage = match env.storage().persistent().get(&key) {
         Some(p) => p,
         None => return None,

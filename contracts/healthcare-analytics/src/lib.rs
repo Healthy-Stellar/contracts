@@ -145,6 +145,7 @@ fn add_metric_value(
     aggregate.min = aggregate.min.min(value);
     aggregate.max = aggregate.max.max(value);
     env.storage().persistent().set(&key, &aggregate);
+    ttl_config::extend_operational_ttl(env, &key);
     Ok(())
 }
 
@@ -279,15 +280,19 @@ impl HealthcareAnalytics {
         requester.require_auth();
 
         // Per-requester throttle check — enforced independently of the global budget.
+        let cpu_used_key = DataKey::RequesterCpuUsed(requester.clone());
+        let mem_used_key = DataKey::RequesterMemoryUsed(requester.clone());
+        ttl_config::extend_operational_ttl_if_exists(&env, &cpu_used_key);
+        ttl_config::extend_operational_ttl_if_exists(&env, &mem_used_key);
         let req_cpu_used: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::RequesterCpuUsed(requester.clone()))
+            .get(&cpu_used_key)
             .unwrap_or(0);
         let req_mem_used: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::RequesterMemoryUsed(requester.clone()))
+            .get(&mem_used_key)
             .unwrap_or(0);
         let req_cpu_limit: u64 = env
             .storage()
@@ -308,9 +313,15 @@ impl HealthcareAnalytics {
 
         let reserve = |job_id| {
             let storage = env.storage().persistent();
-            storage.set(&DataKey::RequesterCpuUsed(requester.clone()), &reserved_cpu);
-            storage.set(&DataKey::RequesterMemoryUsed(requester.clone()), &reserved_mem);
-            storage.set(&DataKey::JobReservation(job_id), &(estimated_cpu, estimated_memory));
+            let cpu_key = DataKey::RequesterCpuUsed(requester.clone());
+            let mem_key = DataKey::RequesterMemoryUsed(requester.clone());
+            let reservation_key = DataKey::JobReservation(job_id);
+            storage.set(&cpu_key, &reserved_cpu);
+            storage.set(&mem_key, &reserved_mem);
+            storage.set(&reservation_key, &(estimated_cpu, estimated_memory));
+            ttl_config::extend_operational_ttl(&env, &cpu_key);
+            ttl_config::extend_operational_ttl(&env, &mem_key);
+            ttl_config::extend_operational_ttl(&env, &reservation_key);
         };
 
         let throttled = should_throttle_job(&env, &report_type);
@@ -360,10 +371,12 @@ impl HealthcareAnalytics {
                         quota,
                     );
                     reserve(job_id);
+                    let quality_key = DataKey::JobResultQuality(job_id);
                     env.storage().persistent().set(
-                        &DataKey::JobResultQuality(job_id),
+                        &quality_key,
                         &ResultQuality::Truncated,
                     );
+                    ttl_config::extend_operational_ttl(&env, &quality_key);
                     env.events().publish(
                         (symbol_short!("rep_degr"), requester.clone()),
                         (
@@ -395,10 +408,12 @@ impl HealthcareAnalytics {
                         quota,
                     );
                     reserve(job_id);
+                    let quality_key = DataKey::JobResultQuality(job_id);
                     env.storage().persistent().set(
-                        &DataKey::JobResultQuality(job_id),
+                        &quality_key,
                         &ResultQuality::Sampled,
                     );
+                    ttl_config::extend_operational_ttl(&env, &quality_key);
                     env.events().publish(
                         (symbol_short!("rep_degr"), requester.clone()),
                         (
@@ -438,9 +453,11 @@ impl HealthcareAnalytics {
 
     /// Return the result quality for a report job (`Full` if not degraded).
     pub fn get_job_result_quality(env: Env, job_id: u64) -> ResultQuality {
+        let key = DataKey::JobResultQuality(job_id);
+        ttl_config::extend_operational_ttl_if_exists(&env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::JobResultQuality(job_id))
+            .get(&key)
             .unwrap_or(ResultQuality::Full)
     }
 
@@ -527,10 +544,12 @@ impl HealthcareAnalytics {
 
         Self::settle_requester_usage(&env, job_id, &job.requested_by, cpu_used, memory_used)?;
 
+        let quality_key = DataKey::JobResultQuality(job_id);
+        ttl_config::extend_operational_ttl_if_exists(&env, &quality_key);
         let result_quality: ResultQuality = env
             .storage()
             .persistent()
-            .get(&DataKey::JobResultQuality(job_id))
+            .get(&quality_key)
             .unwrap_or(ResultQuality::Full);
 
         env.events().publish(
@@ -571,6 +590,7 @@ impl HealthcareAnalytics {
         )?;
         job.state = JobState::Failed;
         env.storage().persistent().set(&ResourceKey::ReportJob(job_id), &job);
+        ttl_config::extend_operational_ttl(&env, &ResourceKey::ReportJob(job_id));
 
         // Remove from running jobs
         let running: Vec<u64> = env
@@ -589,6 +609,7 @@ impl HealthcareAnalytics {
         env.storage()
             .persistent()
             .set(&ResourceKey::RunningJobs, &new_running);
+        ttl_config::extend_operational_ttl(&env, &ResourceKey::RunningJobs);
 
         let incident_key = DataKey::LastFailureIncident(job.requested_by.clone());
         let now = env.ledger().timestamp();
@@ -610,6 +631,7 @@ impl HealthcareAnalytics {
             let _ = attach_evidence(&env, incident_id, EvidenceType::ErrorLog, hash, job.requested_by.clone());
 
             env.storage().persistent().set(&incident_key, &now);
+            ttl_config::extend_operational_ttl(&env, &incident_key);
         }
 
         env.events()
@@ -800,15 +822,19 @@ impl HealthcareAnalytics {
 
     /// Return cumulative resource usage for a specific requester.
     pub fn get_requester_usage(env: Env, requester: Address) -> ResourceUsage {
+        let cpu_key = DataKey::RequesterCpuUsed(requester.clone());
+        let mem_key = DataKey::RequesterMemoryUsed(requester.clone());
+        ttl_config::extend_operational_ttl_if_exists(&env, &cpu_key);
+        ttl_config::extend_operational_ttl_if_exists(&env, &mem_key);
         let cpu_used: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::RequesterCpuUsed(requester.clone()))
+            .get(&cpu_key)
             .unwrap_or(0);
         let memory_used: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::RequesterMemoryUsed(requester.clone()))
+            .get(&mem_key)
             .unwrap_or(0);
         ResourceUsage {
             cpu_used,
@@ -856,9 +882,11 @@ impl HealthcareAnalytics {
             return Err(Error::Unauthorized);
         }
 
+        let provider_key = DataKey::AuthorizedProvider(provider);
         env.storage()
             .persistent()
-            .set(&DataKey::AuthorizedProvider(provider), &true);
+            .set(&provider_key, &true);
+        ttl_config::extend_operational_ttl(&env, &provider_key);
 
         Ok(())
     }
@@ -905,10 +933,12 @@ impl HealthcareAnalytics {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         recorder.require_auth();
+        let provider_key = DataKey::AuthorizedProvider(recorder);
+        ttl_config::extend_operational_ttl_if_exists(&env, &provider_key);
         let authorized: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::AuthorizedProvider(recorder))
+            .get(&provider_key)
             .unwrap_or(false);
         if !authorized {
             return Err(Error::Unauthorized);
@@ -965,6 +995,7 @@ impl HealthcareAnalytics {
         let mut day = first_day;
         loop {
             let key = DataKey::MetricAggregate(metric_type.clone(), category.clone(), day);
+            ttl_config::extend_operational_ttl_if_exists(&env, &key);
             if let Some(aggregate) = env
                 .storage()
                 .persistent()
@@ -1042,20 +1073,22 @@ impl HealthcareAnalytics {
             period,
         };
 
+        let record_key = DataKey::QualityMetric(id);
         env.storage()
             .persistent()
-            .set(&DataKey::QualityMetric(id), &record);
+            .set(&record_key, &record);
+        ttl_config::extend_operational_ttl(&env, &record_key);
 
+        let index_key = DataKey::QualityMetricsByProvider(provider_id.clone());
+        ttl_config::extend_operational_ttl_if_exists(&env, &index_key);
         let mut ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::QualityMetricsByProvider(provider_id.clone()))
+            .get(&index_key)
             .unwrap_or(Vec::new(&env));
         ids.push_back(id);
-        env.storage().persistent().set(
-            &DataKey::QualityMetricsByProvider(provider_id.clone()),
-            &ids,
-        );
+        env.storage().persistent().set(&index_key, &ids);
+        ttl_config::extend_operational_ttl(&env, &index_key);
 
         env.events()
             .publish((symbol_short!("rec_qm"), provider_id), metric_name);
@@ -1069,19 +1102,23 @@ impl HealthcareAnalytics {
         provider_id: Address,
         period: u64,
     ) -> Result<Vec<QualityMetricRecord>, Error> {
+        let index_key = DataKey::QualityMetricsByProvider(provider_id);
+        ttl_config::extend_operational_ttl_if_exists(&env, &index_key);
         let ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::QualityMetricsByProvider(provider_id))
+            .get(&index_key)
             .unwrap_or(Vec::new(&env));
 
         let mut results: Vec<QualityMetricRecord> = Vec::new(&env);
 
         for id in ids.iter() {
+            let record_key = DataKey::QualityMetric(id);
+            ttl_config::extend_operational_ttl_if_exists(&env, &record_key);
             if let Some(record) = env
                 .storage()
                 .persistent()
-                .get::<DataKey, QualityMetricRecord>(&DataKey::QualityMetric(id))
+                .get::<DataKey, QualityMetricRecord>(&record_key)
             {
                 if record.period == period {
                     results.push_back(record);
@@ -1144,6 +1181,8 @@ impl HealthcareAnalytics {
         let memory = settle(&memory_key, reserved_memory, memory)?;
         storage.set(&cpu_key, &cpu);
         storage.set(&memory_key, &memory);
+        ttl_config::extend_operational_ttl(env, &cpu_key);
+        ttl_config::extend_operational_ttl(env, &memory_key);
         storage.remove(&reservation_key);
         Ok(())
     }
