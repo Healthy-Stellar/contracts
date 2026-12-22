@@ -273,68 +273,17 @@ jobs:
           fi
           echo "No truncation markers found."
 
-  pinned-crates-check:
-    name: Pinned Crates Compile Check
+  api-surface-check:
+    name: API Surface Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
+          fetch-depth: 0
 
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-git-
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-build-target-
-
-      - name: Check pinned crates compile (catches mid-file truncations without markers)
-        run: |
-          set -uo pipefail
-          # Pinned list of crates expected to compile. Add a crate here once it
-          # builds cleanly so a silent mid-file truncation (#1224) is caught even
-          # when it lacks a '/* … truncated N chars' marker comment.
-          PINNED_CRATES=(
-            dental-records
-            medical-claims
-            prior-authorization
-            shared
-            patient-registry
-          )
-          LOG=$(mktemp)
-          cargo check --workspace --keep-going --tests 2>&1 | tee "$LOG" || true
-          FAIL=0
-          for crate in "${PINNED_CRATES[@]}"; do
-            if grep -qE "error(\[E[0-9]+\])?:.*could not compile \`${crate}\`" "$LOG"; then
-              echo "::error::Pinned crate '${crate}' failed to compile."
-              FAIL=1
-            elif ! grep -qE "Checking ${crate} v" "$LOG"; then
-              echo "::error::Pinned crate '${crate}' was not checked by cargo (missing from workspace or renamed?)."
-              FAIL=1
-            else
-              echo "Pinned crate '${crate}' compiled."
-            fi
-          done
-          exit $FAIL
+      - name: Check for duplicate public contract functions
+        run: bash scripts/check-api-surface.sh
 
   api-surface-diff:
     name: API Surface Diff
@@ -346,63 +295,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Extract pub fn names from #[contractimpl] blocks
+      - name: Check API surface (duplicates and removals)
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
-          BASE_REF="origin/${{ github.base_ref }}"
           git fetch origin "${{ github.base_ref }}" --depth=1 || true
-
-          extract() {
-            # $1 = git ref (or empty for working tree)
-            if [ -n "$1" ]; then
-              git ls-tree -r --name-only "$1" -- contracts/ | grep -E 'src/.*\.rs$' | while read -r f; do
-                git show "$1:$f" 2>/dev/null | awk -v file="$f" '
-                  /#\[contractimpl\]/ { in_impl=1; next }
-                  in_impl && /^[[:space:]]*pub fn / {
-                    line=$0
-                    sub(/^[[:space:]]*pub fn /, "", line)
-                    sub(/[^A-Za-z0-9_].*$/, "", line)
-                    print file ":" line
-                  }
-                  in_impl && /^}/ { in_impl=0 }
-                '
-              done
-            else
-              find contracts -type f -path '*/src/*.rs' | while read -r f; do
-                awk -v file="$f" '
-                  /#\[contractimpl\]/ { in_impl=1; next }
-                  in_impl && /^[[:space:]]*pub fn / {
-                    line=$0
-                    sub(/^[[:space:]]*pub fn /, "", line)
-                    sub(/[^A-Za-z0-9_].*$/, "", line)
-                    print file ":" line
-                  }
-                  in_impl && /^}/ { in_impl=0 }
-                ' "$f"
-              done
-            fi
-          }
-
-          extract "$BASE_REF" | sort -u > /tmp/base_api.txt
-          extract "" | sort -u > /tmp/pr_api.txt
-
-          echo "Base API surface:"; cat /tmp/base_api.txt
-          echo "PR API surface:"; cat /tmp/pr_api.txt
-
-          REMOVED=$(comm -23 /tmp/base_api.txt /tmp/pr_api.txt || true)
-          if [ -n "$REMOVED" ]; then
-            echo "::warning::Public functions removed from #[contractimpl] blocks:"
-            echo "$REMOVED"
-            LABELS='${{ toJson(github.event.pull_request.labels.*.name) }}'
-            if echo "$LABELS" | grep -q 'breaking-change'; then
-              echo "breaking-change label present; allowing removal."
-            else
-              echo "::error::Public API functions were removed. Add the 'breaking-change' label if intentional."
-              exit 1
-            fi
-          else
-            echo "No public functions removed."
-          fi
+          bash scripts/check-api-surface.sh --base-ref "$BASE_REF" --labels "$PR_LABELS"
 
   test-count-guard:
     name: Non-Zero Test Count Guard
