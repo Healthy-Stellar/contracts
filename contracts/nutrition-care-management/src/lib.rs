@@ -56,6 +56,32 @@ pub struct NutritionCareContract;
 
 #[contractimpl]
 impl NutritionCareContract {
+    /// Bind the contraindication admin and, optionally, the cross-contract
+    /// pointers at deployment.
+    ///
+    /// Runs atomically as part of contract creation and cannot be called again,
+    /// so no caller can race the deployer to become admin. Rotate the admin
+    /// afterwards with `propose_admin` / `accept_admin`.
+    pub fn __constructor(
+        env: Env,
+        admin: Address,
+        prescription_contract: Option<Address>,
+        care_plan_contract: Option<Address>,
+    ) {
+        ttl_config::extend_instance_ttl(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::ContraindicationAdmin, &admin);
+        if let Some(addr) = prescription_contract {
+            env.storage()
+                .instance()
+                .set(&DataKey::PrescriptionContractAddress, &addr);
+        }
+        if let Some(addr) = care_plan_contract {
+            set_care_plan_contract_address(&env, &addr);
+        }
+    }
+
     // ------------------------------------------------------------------
     // 1. conduct_nutrition_assessment
     // ------------------------------------------------------------------
@@ -355,56 +381,72 @@ impl NutritionCareContract {
         if admin != stored_admin {
             return Err(Error::Unauthorized);
         }
+        let old: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PrescriptionContractAddress);
         env.storage()
             .instance()
             .set(&DataKey::PrescriptionContractAddress, &prescription_contract);
+        env.events().publish(
+            (Symbol::new(&env, "prescription_contract_set"),),
+            (old, prescription_contract),
+        );
         Ok(())
     }
 
-    /// One-time initialization of the contraindication admin.
-    /// Fails if an admin has already been set; use `set_contraindication_admin`
-    /// (called by the current admin) to rotate the admin afterwards.
-    pub fn init_contraindication_admin(env: Env, admin: Address) -> Result<(), Error> {
+    /// Propose `new_admin` as the next contraindication admin.
+    /// Only the current admin can propose. The proposal takes effect only once
+    /// `new_admin` calls `accept_admin`; a new proposal replaces any pending one.
+    pub fn propose_admin(env: Env, current: Address, new_admin: Address) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        admin.require_auth();
-        if env
+        current.require_auth();
+        let stored_admin: Address = env
             .storage()
             .instance()
-            .has(&DataKey::ContraindicationAdmin)
-        {
+            .get(&DataKey::ContraindicationAdmin)
+            .ok_or(Error::Unauthorized)?;
+        if current != stored_admin {
             return Err(Error::Unauthorized);
         }
         env.storage()
             .instance()
-            .set(&DataKey::ContraindicationAdmin, &admin);
+            .set(&DataKey::PendingContraindicationAdmin, &new_admin);
+        env.events().publish(
+            (Symbol::new(&env, "admin_proposed"),),
+            (current, new_admin),
+        );
         Ok(())
     }
 
-    /// Set the admin address for managing contraindication lists.
-    ///
-    /// Only succeeds if no admin has been set yet (first-time setup), or if
-    /// called by the current admin (rotation). This prevents any caller from
-    /// self-appointing as admin once one has already been established.
-    pub fn set_contraindication_admin(
-        env: Env,
-        admin: Address,
-    ) -> Result<(), Error> {
+    /// Accept a pending admin proposal. Only the proposed address can accept,
+    /// which completes the rotation and clears the pending proposal.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        admin.require_auth();
-
-        if let Some(current_admin) = env
+        new_admin.require_auth();
+        let pending: Address = env
             .storage()
             .instance()
-            .get::<_, Address>(&DataKey::ContraindicationAdmin)
-        {
-            if admin != current_admin {
-                return Err(Error::Unauthorized);
-            }
+            .get(&DataKey::PendingContraindicationAdmin)
+            .ok_or(Error::Unauthorized)?;
+        if new_admin != pending {
+            return Err(Error::Unauthorized);
         }
-
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ContraindicationAdmin)
+            .ok_or(Error::Unauthorized)?;
         env.storage()
             .instance()
-            .set(&DataKey::ContraindicationAdmin, &admin);
+            .set(&DataKey::ContraindicationAdmin, &new_admin);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingContraindicationAdmin);
+        env.events().publish(
+            (Symbol::new(&env, "admin_changed"),),
+            (old_admin, new_admin),
+        );
         Ok(())
     }
 
@@ -1096,7 +1138,12 @@ impl NutritionCareContract {
         if admin != stored_admin {
             return Err(Error::Unauthorized);
         }
+        let old: Option<Address> = get_care_plan_contract_address(&env);
         set_care_plan_contract_address(&env, &care_plan_addr);
+        env.events().publish(
+            (Symbol::new(&env, "care_plan_contract_set"),),
+            (old, care_plan_addr),
+        );
         Ok(())
     }
 
