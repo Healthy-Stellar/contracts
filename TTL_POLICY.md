@@ -297,22 +297,23 @@ TTLs outside the schedule, run `scripts/extend-ttls.sh` directly.
 ./scripts/extend-ttls.sh \
   --network mainnet \
   --identity mainnet-deployer \
-  --ledgers-to-extend 535680 \
+  --ledgers-to-extend 2073600 \
   --dry-run
 
 # Then the real run.
 ./scripts/extend-ttls.sh \
   --network mainnet \
   --identity mainnet-deployer \
-  --ledgers-to-extend 535680
+  --ledgers-to-extend 2073600
 ```
 
 Key flags (see `./scripts/extend-ttls.sh --help` for the full list):
 
 - `--network <name>` — `mainnet` or `testnet`.
 - `--identity <name>` — the local CLI identity name from step 2 (not the raw secret).
-- `--ledgers-to-extend <count>` — defaults to `535680` (~1 year at 5s/ledger); match the value the
-  cron job normally uses unless you have a specific reason to diverge.
+- `--ledgers-to-extend <count>` — defaults to `2073600` (~120 days at 5s/ledger, i.e. 120 × 17,280
+  ledgers per day). The weekly cron job uses the same default, defined once in
+  `scripts/ttl-defaults.sh`; keep them in step unless you have a specific reason to diverge.
 - `--dry-run` — logs the contracts that would be extended without calling `stellar contract extend`.
 
 The script reads contract IDs out of `deployments/<network>.json` and calls `stellar contract extend`

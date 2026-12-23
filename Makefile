@@ -23,9 +23,9 @@ optimize: build-wasm
 			echo "Optimizing $$filename..."; \
 			if command -v wasm-opt >/dev/null 2>&1; then \
 				wasm-opt -O4 -o "target/wasm32-unknown-unknown/release/optimized/$$filename" "$$wasm" || \
-				soroban contract optimize --wasm "$$wasm" --wasm-out "target/wasm32-unknown-unknown/release/optimized/$$filename"; \
+				stellar contract optimize --wasm "$$wasm" --wasm-out "target/wasm32-unknown-unknown/release/optimized/$$filename"; \
 			else \
-				soroban contract optimize --wasm "$$wasm" --wasm-out "target/wasm32-unknown-unknown/release/optimized/$$filename"; \
+				stellar contract optimize --wasm "$$wasm" --wasm-out "target/wasm32-unknown-unknown/release/optimized/$$filename"; \
 			fi; \
 		fi; \
 	done

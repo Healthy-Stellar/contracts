@@ -1,0 +1,132 @@
+{
+  "_note": "Constructor arguments used by scripts/deploy_all.sh --network testnet. Each key is a contract; its value maps __constructor parameter names to values passed after `--`. \"${VAR}\" is read from the environment (ADMIN_ADDRESS defaults to the deploying identity's address, TREASURY_ADDRESS to ADMIN_ADDRESS). \"@contract-name\" resolves to that contract's ID in deployments/testnet.json, or to its ID from earlier in the same run. Lists and numbers are passed as JSON. Optional (Option<...>) parameters may be left out. Contracts without a __constructor need no entry.",
+  "access-control": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "provider-registry": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "doctor-registry": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "hospital-registry": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "insurer-registry": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "patient-registry": {
+    "admin": "${ADMIN_ADDRESS}",
+    "treasury": "${TREASURY_ADDRESS}",
+    "fee_token": "${FEE_TOKEN_ADDRESS}"
+  },
+  "health-records": {
+    "admin": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "zk-eligibility": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "zk-eligibility-verifier": {
+    "admin": "${ADMIN_ADDRESS}",
+    "zk_eligibility_contract": "@zk-eligibility"
+  },
+  "prescription-management": {
+    "admin": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "emergency-medical-info": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "medical-claims": {
+    "admin": "${ADMIN_ADDRESS}",
+    "access_control_id": "@access-control",
+    "financial_records_id": "@financial-records",
+    "reconciliation_threshold": 172800,
+    "insurer_registry_id": "@insurer-registry"
+  },
+  "referral": {
+    "admin": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "lab-management": {
+    "admin": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "allergy-tracking": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "allergy-management": {
+    "admin": "${ADMIN_ADDRESS}",
+    "patient_registry": "@patient-registry",
+    "provider_registry": "@provider-registry",
+    "hospital_registry": "@hospital-registry",
+    "insurer_registry": "@insurer-registry"
+  },
+  "immunization-registry": {
+    "regulator": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "clinical-guideline": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "clinical-trial": {
+    "admin": "${ADMIN_ADDRESS}",
+    "patient_registry": "@patient-registry"
+  },
+  "hospital-discharge-management": {
+    "admin": "${ADMIN_ADDRESS}",
+    "hospital_registry": "@hospital-registry",
+    "provider_registry": "@provider-registry"
+  },
+  "healthcare-analytics": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "healthcare-credentialing": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "nutrition-care-management": {
+    "admin": "${ADMIN_ADDRESS}",
+    "prescription_contract": "@prescription-management",
+    "care_plan_contract": "@care-plan"
+  },
+  "mental-health": {
+    "emergency_contract": "@emergency-medical-info"
+  },
+  "rehabilitation-services": {
+    "admin": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "prenatal-pediatric": {
+    "admin": "${ADMIN_ADDRESS}",
+    "provider_registry": "@provider-registry"
+  },
+  "hai-tracking": {
+    "hospital_registry": "@hospital-registry"
+  },
+  "medical-device-tracking": {
+    "regulator": "${ADMIN_ADDRESS}"
+  },
+  "telemedicine": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "multisig-governance": {
+    "signers": ["${ADMIN_ADDRESS}"],
+    "threshold": 1,
+    "ttl_seconds": 604800,
+    "quorum_min": 1
+  },
+  "upgrade-governance": {
+    "signers": ["${ADMIN_ADDRESS}"],
+    "threshold": 1
+  },
+  "governance-voting": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "nft-badges": {
+    "admin": "${ADMIN_ADDRESS}"
+  },
+  "prior-authorization": {
+    "insurer_registry_id": "@insurer-registry"
+  }
+}
