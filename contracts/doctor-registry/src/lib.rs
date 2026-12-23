@@ -8,8 +8,8 @@
 //! ## HIPAA Compliance
 //!
 //! **Access Control Safeguards:** Admin-only initialization and profile creation. Duplicate profile
-//! prevention ensures one profile per doctor address. Address validation prevents invalid entries.
-//! Update and delete operations require proper authorization.
+//! prevention ensures one profile per doctor address. The contract refuses its own address as
+//! admin. Update and delete operations require proper authorization.
 //!
 //! **Audit Controls:** Provider registration events emitted with doctor wallet and profile data.
 //! All profile modifications tracked via storage updates. Admin address maintained for access control.
@@ -18,13 +18,13 @@
 //! specialization and institutional metadata retained for credential verification. Profile deactivation
 //! (if implemented) removes access authorization without deleting historical data.
 //!
-//! **Encryption/Integrity:** Doctor addresses validated via nonzero address checks. Institutional
+//! **Encryption/Integrity:** Institutional
 //! wallet references provide cryptographic identity anchoring. Profile metadata encrypted via
 //! Soroban's secure storage mechanisms.
 
-use shared::privacy::validate_nonzero_address;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
+    Env, String, Vec,
 };
 
 /// Error codes for doctor registry operations
@@ -36,11 +36,16 @@ pub enum Error {
     ProfileNotFound = 2,
     Unauthorized = 3,
     AlreadyInitialized = 4,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 5,
     AlreadyInactive = 6,
     AlreadyActive = 7,
     NoPendingAdmin = 8,
     InvalidReason = 9,
+    /// The contract's own address cannot be the admin.
+    InvalidAdmin = 10,
 }
 
 /// --------------------
@@ -92,8 +97,12 @@ pub struct DoctorRegistry;
 impl DoctorRegistry {
     /// Set the contract admin at deployment. Only the admin (or an authorized
     /// registrar) may create or modify doctor profiles.
+    ///
+    /// Panics if `admin` is the contract's own address.
     pub fn __constructor(env: Env, admin: Address) {
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
+        if admin == env.current_contract_address() {
+            panic_with_error!(&env, Error::InvalidAdmin);
+        }
         env.storage().persistent().set(&DataKey::Admin, &admin);
         ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
     }
@@ -116,9 +125,6 @@ impl DoctorRegistry {
         institution_wallet: Address,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&registrar).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&institution_wallet).map_err(|_| Error::InvalidAddress)?;
         require_admin(&env, &registrar)?;
 
         let key = DataKey::Doctor(wallet.clone());
@@ -161,8 +167,6 @@ impl DoctorRegistry {
         metadata: String,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&registrar).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         require_admin(&env, &registrar)?;
 
         let key = DataKey::Doctor(wallet.clone());
@@ -198,9 +202,6 @@ impl DoctorRegistry {
         name: String,
         institution_wallet: Address,
     ) -> Result<(), Error> {
-        validate_nonzero_address(&registrar).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&institution_wallet).map_err(|_| Error::InvalidAddress)?;
         require_admin(&env, &registrar)?;
 
         let key = DataKey::Doctor(wallet.clone());
@@ -224,7 +225,6 @@ impl DoctorRegistry {
     }
 
     pub fn get_doctor_profile(env: Env, wallet: Address) -> Result<DoctorProfileData, Error> {
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         let key = DataKey::Doctor(wallet);
         let profile = env
             .storage()
@@ -250,8 +250,6 @@ impl DoctorRegistry {
         reason: String,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&registrar).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         require_admin(&env, &registrar)?;
         validate_reason(&env, &reason)?;
 
@@ -299,8 +297,6 @@ impl DoctorRegistry {
         wallet: Address,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&registrar).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         require_admin(&env, &registrar)?;
 
         let key = DataKey::Doctor(wallet.clone());
@@ -335,7 +331,6 @@ impl DoctorRegistry {
 
     /// Return the full status history for a doctor profile.
     pub fn get_status_history(env: Env, wallet: Address) -> Result<Vec<StatusChange>, Error> {
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         let key = DataKey::Doctor(wallet);
         let profile: DoctorProfileData = env
             .storage()
@@ -349,9 +344,10 @@ impl DoctorRegistry {
     /// Propose a new admin (step 1 of two-step rotation).
     /// Requires the current admin to authorize.
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&new_admin).map_err(|_| Error::InvalidAddress)?;
         require_admin(&env, &admin)?;
+        if new_admin == env.current_contract_address() {
+            return Err(Error::InvalidAdmin);
+        }
 
         env.storage()
             .persistent()
@@ -367,7 +363,6 @@ impl DoctorRegistry {
     /// Accept a pending admin proposal (step 2 of two-step rotation).
     /// Requires the proposed admin to authorize.
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
-        validate_nonzero_address(&new_admin).map_err(|_| Error::InvalidAddress)?;
         new_admin.require_auth();
 
         let pending: Address = env
@@ -407,9 +402,6 @@ impl DoctorRegistry {
     /// # Arguments
     /// * `wallet` - The wallet address of the doctor
     pub fn is_active(env: Env, wallet: Address) -> bool {
-        if validate_nonzero_address(&wallet).is_err() {
-            return false;
-        }
         let key = DataKey::Doctor(wallet);
         if let Some(profile) = env.storage().persistent().get::<DataKey, DoctorProfileData>(&key) {
             ttl_config::extend_critical_ttl_if_exists(&env, &key);

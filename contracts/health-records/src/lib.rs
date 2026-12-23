@@ -39,7 +39,7 @@ use shared::incident_tracking::{
     capture_incident, get_incidents_by_correlation_id as shared_get_by_corr, IncidentSeverity,
 };
 use shared::privacy::{
-    validate_encrypted_ref, validate_nonzero_address, validate_policy_metadata, EncryptedEnvelopeRef, PolicyMetadata,
+    validate_encrypted_ref, validate_policy_metadata, EncryptedEnvelopeRef, PolicyMetadata,
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, Bytes,
@@ -166,6 +166,9 @@ pub enum Error {
     ConsentNotGranted = 3,
     InvalidEncryptedEnvelope = 4,
     InvalidPolicyMetadata = 5,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 6,
     BatchTooLarge = 7,
     ProviderNotRegistered = 8,
@@ -317,9 +320,6 @@ impl HealthRecords {
     /// `provider_registry` at a malicious contract.
     pub fn __constructor(env: Env, admin: Address, provider_registry: Address) {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
-        validate_nonzero_address(&provider_registry)
-            .expect("provider registry address must not be zero");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::ProviderRegistry, &provider_registry);
     }
@@ -335,8 +335,6 @@ impl HealthRecords {
         patient_nonce: u64,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         patient.require_auth();
         Self::verify_and_increment_nonce(&env, &patient, patient_nonce)?;
         if is_deregistering(&env, &patient) {
@@ -372,8 +370,6 @@ impl HealthRecords {
     /// Patient revokes all consent for a provider.
     pub fn revoke_consent(env: Env, patient: Address, provider: Address, patient_nonce: u64) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         patient.require_auth();
         Self::verify_and_increment_nonce(&env, &patient, patient_nonce)?;
         env.storage()
@@ -440,7 +436,6 @@ impl HealthRecords {
         max_items: u32,
     ) -> Result<u32, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
         if max_items == 0 {
             return Err(Error::InvalidMaxItems);
         }
@@ -582,7 +577,6 @@ impl HealthRecords {
         patient: Address,
         page: u32,
     ) -> Result<Vec<u64>, Error> {
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
         patient.require_auth();
         let key = DataKey::PatientRecords(patient, page);
         ttl_config::extend_critical_ttl_if_exists(&env, &key);
@@ -613,8 +607,6 @@ impl HealthRecords {
         provider_nonce: u64,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         provider.require_auth();
         Self::verify_and_increment_nonce(&env, &provider, provider_nonce)?;
         validate_encrypted_ref(&encrypted_ref).map_err(|_| Error::InvalidEncryptedEnvelope)?;
@@ -687,7 +679,6 @@ impl HealthRecords {
         category: RecordCategory,
         page: u32,
     ) -> Result<Vec<u64>, Error> {
-        validate_nonzero_address(&requester).map_err(|_| Error::InvalidAddress)?;
         requester.require_auth();
 
         let is_admin = env
@@ -726,8 +717,6 @@ impl HealthRecords {
     /// Set an authorized analytics address that can query category indexes. Admin-only.
     pub fn set_analytics_address(env: Env, admin: Address, analytics: Address) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&analytics).map_err(|_| Error::InvalidAddress)?;
         admin.require_auth();
 
         let current_admin: Address = env
@@ -763,7 +752,6 @@ impl HealthRecords {
         provider_nonce: u64,
     ) -> Result<Vec<u64>, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         provider.require_auth();
         Self::verify_and_increment_nonce(&env, &provider, provider_nonce)?;
 
@@ -781,7 +769,6 @@ impl HealthRecords {
         let timestamp = env.ledger().timestamp();
 
         for input in records.iter() {
-            validate_nonzero_address(&input.patient).map_err(|_| Error::InvalidAddress)?;
             validate_encrypted_ref(&input.encrypted_ref)
                 .map_err(|_| Error::InvalidEncryptedEnvelope)?;
             validate_policy_metadata(&input.policy).map_err(|_| Error::InvalidPolicyMetadata)?;
@@ -841,7 +828,6 @@ impl HealthRecords {
 
     /// Retrieve a record. Caller must be the patient or have active read consent.
     pub fn get_record(env: Env, caller: Address, record_id: u64) -> Result<MedicalRecord, Error> {
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
         let record_key = DataKey::Record(record_id);
@@ -871,7 +857,6 @@ impl HealthRecords {
         expected_hash: Bytes,
     ) -> Result<bool, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
         let record_key = DataKey::Record(record_id);
@@ -929,7 +914,6 @@ impl HealthRecords {
         caller_nonce: u64,
     ) -> Result<u32, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         validate_encrypted_ref(&new_encrypted_ref).map_err(|_| Error::InvalidEncryptedEnvelope)?;
         validate_policy_metadata(&new_policy).map_err(|_| Error::InvalidPolicyMetadata)?;
         caller.require_auth();
@@ -1009,7 +993,6 @@ impl HealthRecords {
         record_id: u64,
         version: u32,
     ) -> Result<MedicalRecord, Error> {
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
         let current: MedicalRecord = env
@@ -1047,7 +1030,6 @@ impl HealthRecords {
         reporter_nonce: u64,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&reporter).map_err(|_| Error::InvalidAddress)?;
         reporter.require_auth();
         Self::verify_and_increment_nonce(&env, &reporter, reporter_nonce)?;
         Ok(capture_incident(

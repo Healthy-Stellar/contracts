@@ -22,11 +22,9 @@
 //! participation status maintained. Policy information persisted for contract validation. Deactivated
 //! insurers retain historical data without deletion.
 //!
-//! **Encryption/Integrity:** Insurer addresses validated via nonzero checks. Address immutable
-//! once registered. Insurer metadata stored encrypted in persistent state. Network participation
-//! status validated before claims processing.
+//! **Encryption/Integrity:** Insurer address immutable once registered. Insurer metadata stored
+//! encrypted in persistent state. Network participation status validated before claims processing.
 
-use shared::privacy::validate_nonzero_address;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
     String, Symbol, Vec,
@@ -45,6 +43,9 @@ pub enum Error {
     ReviewerNotFound = 4,
     NoReviewersFound = 5,
     NotAuthorized = 6,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 7,
     PlanNotFound = 8,
     BatchSizeExceeded = 9,
@@ -146,7 +147,6 @@ impl InsurerRegistry {
 
     pub fn __constructor(env: Env, admin: Address) {
         ttl_config::extend_instance_ttl(&env);
-        assert!(validate_nonzero_address(&admin).is_ok());
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
     }
@@ -158,7 +158,6 @@ impl InsurerRegistry {
         trusted: bool,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
         let key = DataKey::TrustedIssuer(issuer.clone());
         if trusted {
@@ -194,8 +193,6 @@ impl InsurerRegistry {
         revocation_reference: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
         issuer.require_auth();
         Self::require_trusted_issuer(&env, &issuer)?;
@@ -249,8 +246,6 @@ impl InsurerRegistry {
         revocation_reference: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
         issuer.require_auth();
         Self::require_trusted_issuer(&env, &issuer)?;
@@ -287,9 +282,6 @@ impl InsurerRegistry {
     /// Only the registry admin may reinstate an insurer, and only a revoked one.
     /// The prior revocation is preserved in the status history.
     pub fn reinstate_insurer(env: Env, admin: Address, wallet: Address) -> Result<(), Error> {
-        ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
 
         let key = DataKey::Insurer(wallet.clone());
@@ -396,7 +388,6 @@ impl InsurerRegistry {
     /// * `metadata` - Updated metadata information
     pub fn update_insurer(env: Env, wallet: Address, metadata: String) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let key = DataKey::Insurer(wallet.clone());
@@ -430,7 +421,6 @@ impl InsurerRegistry {
         contact_details: String,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let key = DataKey::Insurer(wallet.clone());
@@ -466,7 +456,6 @@ impl InsurerRegistry {
         coverage_policies: String,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let key = DataKey::Insurer(wallet.clone());
@@ -497,7 +486,6 @@ impl InsurerRegistry {
     /// # Returns
     /// The InsurerData for the given wallet address
     pub fn get_insurer(env: Env, wallet: Address) -> Result<InsurerData, Error> {
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         let key = DataKey::Insurer(wallet);
         env.storage()
             .persistent()
@@ -527,7 +515,6 @@ impl InsurerRegistry {
         plans: Vec<CoveragePlan>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         let insurer_key = DataKey::Insurer(insurer_wallet.clone());
@@ -593,7 +580,6 @@ impl InsurerRegistry {
         effective_until: Option<u64>,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let insurer_key = DataKey::Insurer(wallet.clone());
@@ -668,8 +654,6 @@ impl InsurerRegistry {
         reviewer_wallet: Address,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&reviewer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         // Verify insurer exists and credential is valid
@@ -719,7 +703,6 @@ impl InsurerRegistry {
         reviewers: Vec<Address>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         if reviewers.len() > 20 {
@@ -789,8 +772,6 @@ impl InsurerRegistry {
         reviewer_wallet: Address,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&reviewer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         let rm_insurer_key = DataKey::Insurer(insurer_wallet.clone());
@@ -853,8 +834,6 @@ impl InsurerRegistry {
         reason: Symbol,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
 
         let key = DataKey::Insurer(wallet.clone());

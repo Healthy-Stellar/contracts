@@ -1,5 +1,4 @@
 use crate::types::{DataKey, Error, Referral, ReferralStatus};
-use shared::privacy::validate_nonzero_address;
 use shared::counters::safe_increment;
 use shared::pagination::{self, PageParams};
 use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, IntoVal, Symbol, Vec, vec};
@@ -32,8 +31,6 @@ impl ReferralContract {
     /// Runs atomically at deployment, so the admin and provider registry cannot
     /// be chosen by a front-runner.
     pub fn __constructor(env: Env, admin: Address, provider_registry: Address) {
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
-        validate_nonzero_address(&provider_registry).expect("provider registry address must not be zero");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -55,7 +52,6 @@ impl ReferralContract {
             return Err(Error::NotAuthorized);
         }
         admin.require_auth();
-        validate_nonzero_address(&provider_registry).map_err(|_| Error::InvalidAddress)?;
         env.storage()
             .instance()
             .set(&DataKey::ProviderRegistry, &provider_registry);
@@ -154,9 +150,6 @@ impl ReferralContract {
         requested_services_hash: BytesN<32>,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&referring_provider).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&patient_id).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&referred_to).map_err(|_| Error::InvalidAddress)?;
         referring_provider.require_auth();
 
         if !Self::is_provider_registered(&env, &referring_provider) {
@@ -234,7 +227,6 @@ impl ReferralContract {
         caller: Address,
         referral_id: u64,
     ) -> Result<Referral, Error> {
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
         let referral: Referral = env
@@ -262,7 +254,6 @@ impl ReferralContract {
         page: u32,
         page_size: u32,
     ) -> Result<Vec<u64>, Error> {
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
         Self::read_index_page(
             &env,
@@ -281,7 +272,6 @@ impl ReferralContract {
         page: u32,
         page_size: u32,
     ) -> Result<Vec<u64>, Error> {
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
         patient.require_auth();
         Self::read_index_page(
             &env,
@@ -299,7 +289,6 @@ impl ReferralContract {
         estimated_appointment_date: Option<u64>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -343,9 +332,7 @@ impl ReferralContract {
         suggest_alternative: Option<Address>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         if let Some(alt) = &suggest_alternative {
-            validate_nonzero_address(alt).map_err(|_| Error::InvalidAddress)?;
         }
         receiving_provider.require_auth();
 
@@ -414,7 +401,6 @@ impl ReferralContract {
         status_note_hash: Option<BytesN<32>>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&provider_id).map_err(|_| Error::InvalidAddress)?;
         provider_id.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -495,7 +481,6 @@ impl ReferralContract {
         followup_required: bool,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -544,7 +529,6 @@ impl ReferralContract {
         summary_hash: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&from_provider).map_err(|_| Error::InvalidAddress)?;
         from_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -578,7 +562,6 @@ impl ReferralContract {
         information_needed_hash: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&requesting_provider).map_err(|_| Error::InvalidAddress)?;
         requesting_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));

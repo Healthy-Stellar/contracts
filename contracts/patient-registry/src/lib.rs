@@ -22,7 +22,7 @@
 //! records retained for audit trail. Historical data preserved for continuity of care.
 //!
 //! **Encryption/Integrity:** EncryptedEnvelopeRef for contact information with content hashing.
-//! PolicyMetadata enforces encryption requirements. Nonzero address validation. Hash validation
+//! PolicyMetadata enforces encryption requirements. Hash validation
 //! ensures contact data integrity. Pagination queries validated.
 
 use shared::pagination::PageResult;
@@ -31,7 +31,7 @@ use shared::incident_tracking::{
     capture_incident, get_incidents_by_correlation_id as shared_get_by_corr, IncidentSeverity,
 };
 use shared::privacy::{
-    validate_encrypted_ref, validate_nonzero_address, validate_nonzero_hash, validate_policy_metadata,
+    validate_encrypted_ref, validate_nonzero_hash, validate_policy_metadata,
     EncryptedEnvelopeRef, PolicyMetadata,
 };
 use soroban_sdk::{
@@ -360,6 +360,9 @@ pub enum ContractError {
     BatchTooLarge = 24,
     RecordNotFound = 25,
     NoHistoryFound = 26,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 27,
     ProviderNotRegistered = 28,
     /// A Vec parameter or accumulator exceeds its maximum allowed length.
@@ -633,9 +636,6 @@ impl MedicalRegistry {
     /// Runs atomically at deployment and cannot be called again, so no one can
     /// front-run it to set themselves as admin or pick the fee treasury/token.
     pub fn __constructor(env: Env, admin: Address, treasury: Address, fee_token: Address) {
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
-        validate_nonzero_address(&treasury).expect("treasury address must not be zero");
-        validate_nonzero_address(&fee_token).expect("fee token address must not be zero");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Treasury, &treasury);
         env.storage().instance().set(&DataKey::FeeToken, &fee_token);
