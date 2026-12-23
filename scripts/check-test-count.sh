@@ -18,7 +18,7 @@ cd "$REPO_ROOT"
 
 # Prints "<package name>\t<package dir>" for every workspace member.
 list_packages() {
-    cargo metadata --no-deps --format-version 1 | python3 -c '
+    cargo metadata --locked --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
 members = set(meta["workspace_members"])
@@ -55,7 +55,7 @@ while IFS=$'\t' read -r crate dir; do
     CHECKED=$((CHECKED + 1))
 
     echo "::group::cargo test -p $crate"
-    OUT="$(cargo test -p "$crate" 2>&1)"
+    OUT="$(cargo test --locked -p "$crate" 2>&1)"
     STATUS=$?
     echo "$OUT"
     echo "::endgroup::"

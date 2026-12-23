@@ -33,7 +33,7 @@ jobs:
             ${{ runner.os }}-cargo-git-
 
       - name: cargo check healthcare-analytics
-        run: cargo check -p healthcare-analytics
+        run: cargo check --locked -p healthcare-analytics
 
   check-lab-management:
     name: Check lab-management
@@ -62,7 +62,7 @@ jobs:
             ${{ runner.os }}-cargo-git-
 
       - name: cargo check lab-management (lib + tests)
-        run: cargo check -p lab-management --tests
+        run: cargo check --locked -p lab-management --tests
 
   check-medical-device-tracking:
     name: Check medical-device-tracking
@@ -91,7 +91,26 @@ jobs:
             ${{ runner.os }}-cargo-git-
 
       - name: cargo check medical-device-tracking (lib + tests)
-        run: cargo check -p medical-device-tracking --tests
+        run: cargo check --locked -p medical-device-tracking --tests
+
+  lockfile:
+    name: Cargo.lock Up To Date
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      # Fails when a Cargo.toml change is not reflected in the committed
+      # Cargo.lock. Every other cargo command in CI also passes --locked.
+      - name: Check Cargo.lock matches the manifests
+        run: |
+          if ! cargo metadata --locked --format-version 1 > /dev/null; then
+            echo "::error::Cargo.lock is out of date. Run 'cargo metadata --format-version 1 > /dev/null' locally and commit the updated Cargo.lock."
+            exit 1
+          fi
 
   format:
     name: Format Check
@@ -143,7 +162,7 @@ jobs:
             ${{ runner.os }}-cargo-build-target-
 
       - name: Run cargo check
-        run: cargo check --workspace --keep-going --tests
+        run: cargo check --locked --workspace --keep-going --tests
 
   clippy:
     name: Clippy Lint
@@ -182,7 +201,7 @@ jobs:
             ${{ runner.os }}-cargo-build-target-
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features --workspace -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features --workspace -- -D warnings
 
   test:
     name: Test Suite
@@ -219,7 +238,7 @@ jobs:
             ${{ runner.os }}-cargo-build-target-
 
       - name: Run tests
-        run: cargo test --workspace --verbose
+        run: cargo test --locked --workspace --verbose
 
   test-access-control:
     name: Test access-control
@@ -256,7 +275,7 @@ jobs:
             ${{ runner.os }}-cargo-build-target-
 
       - name: Run access-control tests
-        run: cargo test -p access-control --verbose
+        run: cargo test --locked -p access-control --verbose
 
   deploy-manifest-check:
     name: Deployment Manifest Check
@@ -456,7 +475,7 @@ jobs:
             ${{ runner.os }}-cargo-build-target-
 
       - name: Build all contracts to WASM
-        run: cargo build --workspace --target wasm32v1-none --release
+        run: cargo build --locked --workspace --target wasm32v1-none --release
 
       - name: Verify WASM exports match each contract's own #[contractimpl]
         # Fails if a WASM exports entry points it does not declare itself
