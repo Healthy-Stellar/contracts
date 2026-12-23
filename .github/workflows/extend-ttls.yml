@@ -109,15 +109,23 @@ jobs:
         run: |
           cargo install --locked stellar-cli || echo "stellar-cli already installed"
 
+      # `--secret-key` is a boolean "prompt for the key" flag, not a value
+      # option. The CLI reads the key from SOROBAN_SECRET_KEY instead, which
+      # also keeps it out of the process's command line.
       - name: Configure identity
         env:
           STELLAR_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
+          SOROBAN_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
         run: |
           if [ -z "$STELLAR_SECRET_KEY" ]; then
             echo "::error::STELLAR_SECRET_KEY secret is not configured."
             exit 1
           fi
-          stellar keys add extender --secret-key "$STELLAR_SECRET_KEY"
+          stellar keys add extender
+
+      - name: Show extender address
+        run: |
+          echo "Extender address: $(stellar keys address extender)"
 
       - name: Extend TTLs for all deployed contracts
         env:
