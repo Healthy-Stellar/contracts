@@ -63,8 +63,8 @@ pub struct ReportJob {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SystemResourceLimits {
     pub max_concurrent_jobs: u32,
-    pub total_cpu_budget: u64,    // Per ledger
-    pub total_memory_budget: u64, // Per ledger
+    pub total_cpu_budget: u64,    // Per accounting period (see `get_period_length`)
+    pub total_memory_budget: u64, // Per accounting period (see `get_period_length`)
     pub throttle_threshold: u64,  // % of budget at which to throttle
 }
 
@@ -79,6 +79,8 @@ pub enum ResourceKey {
     SystemLimits,
     TotalCpuUsed,     // u64 - cumulative CPU usage this period
     TotalMemoryUsed,  // u64 - cumulative memory usage this period
+    PeriodStart,      // u64 - ledger timestamp at which the current period began
+    PeriodLength,     // u64 - accounting period length in seconds
     JobPriority(u64), // Quick lookup for priority
     ReportTypeThreshold(String), // Threshold for a specific report type
 }
@@ -93,6 +95,71 @@ pub const DEFAULT_MAX_CONCURRENT: u32 = 5;
 pub const DEFAULT_CPU_BUDGET: u64 = 10_000_000;
 pub const DEFAULT_MEMORY_BUDGET: u64 = 1_000_000;
 pub const DEFAULT_THROTTLE_THRESHOLD: u64 = 80; // 80%
+
+/// Default accounting period for the system-wide CPU/memory budgets (24 hours).
+/// `TotalCpuUsed` / `TotalMemoryUsed` are reset when a new period begins.
+pub const DEFAULT_PERIOD_LENGTH: u64 = 86_400;
+
+/// Get the accounting period length in seconds.
+pub fn get_period_length(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&ResourceKey::PeriodLength)
+        .unwrap_or(DEFAULT_PERIOD_LENGTH)
+}
+
+/// Set the accounting period length in seconds. A length of 0 is ignored.
+pub fn set_period_length(env: &Env, period_seconds: u64) {
+    if period_seconds == 0 {
+        return;
+    }
+    env.storage()
+        .instance()
+        .set(&ResourceKey::PeriodLength, &period_seconds);
+}
+
+/// Whether the period recorded in `PeriodStart` has elapsed.
+/// Returns false when no period has started yet.
+fn period_expired(env: &Env) -> bool {
+    match env
+        .storage()
+        .instance()
+        .get::<ResourceKey, u64>(&ResourceKey::PeriodStart)
+    {
+        Some(start) => env.ledger().timestamp() >= start.saturating_add(get_period_length(env)),
+        None => false,
+    }
+}
+
+/// Get the system-wide `(cpu_used, memory_used)` for the current period.
+/// Usage recorded in an elapsed period counts as zero.
+pub fn get_period_usage(env: &Env) -> (u64, u64) {
+    if period_expired(env) {
+        return (0, 0);
+    }
+    let cpu_used: u64 = env
+        .storage()
+        .instance()
+        .get(&ResourceKey::TotalCpuUsed)
+        .unwrap_or(0u64);
+    let memory_used: u64 = env
+        .storage()
+        .instance()
+        .get(&ResourceKey::TotalMemoryUsed)
+        .unwrap_or(0u64);
+    (cpu_used, memory_used)
+}
+
+/// Clear the system-wide usage totals and start a new period now.
+pub fn reset_period_usage(env: &Env) {
+    env.storage().instance().set(&ResourceKey::TotalCpuUsed, &0u64);
+    env.storage()
+        .instance()
+        .set(&ResourceKey::TotalMemoryUsed, &0u64);
+    env.storage()
+        .instance()
+        .set(&ResourceKey::PeriodStart, &env.ledger().timestamp());
+}
 
 /// Get or initialize system resource limits
 pub fn get_system_limits(env: &Env) -> SystemResourceLimits {
@@ -132,16 +199,7 @@ pub fn set_report_type_threshold(env: &Env, report_type: String, threshold: u64)
 /// Check if a job should be throttled due to resource constraints
 pub fn should_throttle_job(env: &Env, report_type: &String) -> bool {
     let limits = get_system_limits(env);
-    let cpu_used: u64 = env
-        .storage()
-        .instance()
-        .get(&ResourceKey::TotalCpuUsed)
-        .unwrap_or(0u64);
-    let memory_used: u64 = env
-        .storage()
-        .instance()
-        .get(&ResourceKey::TotalMemoryUsed)
-        .unwrap_or(0u64);
+    let (cpu_used, memory_used) = get_period_usage(env);
 
     let cpu_percent = (cpu_used * 100) / limits.total_cpu_budget;
     let memory_percent = (memory_used * 100) / limits.total_memory_budget;
@@ -164,17 +222,8 @@ pub fn can_accept_job(env: &Env, requested_quota: &ResourceQuota) -> bool {
         return false;
     }
 
-    // Check remaining budget
-    let cpu_used: u64 = env
-        .storage()
-        .instance()
-        .get(&ResourceKey::TotalCpuUsed)
-        .unwrap_or(0u64);
-    let memory_used: u64 = env
-        .storage()
-        .instance()
-        .get(&ResourceKey::TotalMemoryUsed)
-        .unwrap_or(0u64);
+    // Check remaining budget for the current period
+    let (cpu_used, memory_used) = get_period_usage(env);
 
     let cpu_available = limits.total_cpu_budget.saturating_sub(cpu_used);
     let memory_available = limits.total_memory_budget.saturating_sub(memory_used);
@@ -309,24 +358,23 @@ pub fn complete_job(env: &Env, job_id: u64, cpu_used: u64, memory_used: u64) -> 
         .persistent()
         .set(&ResourceKey::ReportJob(job_id), &job);
 
-    // Update system totals
-    let cpu_total: u64 = env
-        .storage()
-        .instance()
-        .get(&ResourceKey::TotalCpuUsed)
-        .unwrap_or(0u64);
-    let memory_total: u64 = env
-        .storage()
-        .instance()
-        .get(&ResourceKey::TotalMemoryUsed)
-        .unwrap_or(0u64);
+    // Update system totals, starting a new period first if the current one
+    // has elapsed (or none has started yet).
+    if period_expired(env) {
+        reset_period_usage(env);
+    } else if !env.storage().instance().has(&ResourceKey::PeriodStart) {
+        env.storage()
+            .instance()
+            .set(&ResourceKey::PeriodStart, &env.ledger().timestamp());
+    }
+    let (cpu_total, memory_total) = get_period_usage(env);
 
     env.storage()
         .instance()
-        .set(&ResourceKey::TotalCpuUsed, &(cpu_total + cpu_used));
+        .set(&ResourceKey::TotalCpuUsed, &cpu_total.saturating_add(cpu_used));
     env.storage()
         .instance()
-        .set(&ResourceKey::TotalMemoryUsed, &(memory_total + memory_used));
+        .set(&ResourceKey::TotalMemoryUsed, &memory_total.saturating_add(memory_used));
 
     // Remove from running
     let mut running: Vec<u64> = env

@@ -14,7 +14,9 @@
 //!
 //! **Audit Controls:** Insurer registration events logged with insurer address and name. Network
 //! participation events tracked. Policy information update events recorded. Claims approval authority
-//! logged. Insurer deactivation events tracked.
+//! logged. Insurer deactivation events tracked. Every credential revocation and reinstatement is
+//! appended to a bounded per-insurer status history (`get_status_history`), so the original
+//! revocation stays readable after the insurer is reinstated.
 //!
 //! **Data Retention Policy:** Insurer records retained indefinitely for claims history. Network
 //! participation status maintained. Policy information persisted for contract validation. Deactivated
@@ -47,9 +49,30 @@ pub enum Error {
     PlanNotFound = 8,
     BatchSizeExceeded = 9,
     InvalidCredentialExpiry = 10,
+    AlreadyRevoked = 11,
+    NotRevoked = 12,
 }
 
 pub const MAX_CREDENTIAL_LIFETIME: u64 = 2 * 365 * 24 * 60 * 60;
+
+/// Maximum number of entries kept in an insurer's status history. Once full,
+/// the oldest entry is dropped to make room for the newest.
+pub const MAX_STATUS_HISTORY: u32 = 50;
+
+/// A single entry in an insurer's credential status history. Appended on every
+/// revocation and reinstatement, following `doctor-registry`'s `status_history`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusChange {
+    /// `true` for a revocation, `false` for a reinstatement.
+    pub revoked: bool,
+    /// Revocation reason code; `None` for reinstatements.
+    pub reason: Option<Symbol>,
+    /// Admin that performed the change.
+    pub by: Address,
+    /// Ledger timestamp of the change.
+    pub at: u64,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +118,8 @@ pub enum DataKey {
     CoveragePlanCounter(Address),
     Admin,
     TrustedIssuer(Address),
+    /// insurer_wallet -> Vec<StatusChange> (bounded by `MAX_STATUS_HISTORY`)
+    StatusHistory(Address),
 }
 
 #[contract]
@@ -242,8 +267,10 @@ impl InsurerRegistry {
     }
 
     /// Clear a credential revocation so the insurer can be renewed and used again.
-    /// Only the registry admin may reinstate an insurer.
+    /// Only the registry admin may reinstate an insurer, and only a revoked one.
+    /// The prior revocation is preserved in the status history.
     pub fn reinstate_insurer(env: Env, admin: Address, wallet: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
         validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
         validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
@@ -254,15 +281,60 @@ impl InsurerRegistry {
             .persistent()
             .get(&key)
             .ok_or(Error::InsurerNotFound)?;
+        if insurer.credential.revoked_at.is_none() {
+            return Err(Error::NotRevoked);
+        }
         insurer.credential.revoked_at = None;
         insurer.credential.revocation_reason = None;
         insurer.credential.revoked_by = None;
         env.storage().persistent().set(&key, &insurer);
         ttl_config::extend_critical_ttl(&env, &key);
+        Self::append_status_change(
+            &env,
+            &wallet,
+            StatusChange {
+                revoked: false,
+                reason: None,
+                by: admin.clone(),
+                at: env.ledger().timestamp(),
+            },
+        );
 
         env.events()
             .publish((symbol_short!("cred_rein"), wallet, admin), ());
         Ok(())
+    }
+
+    /// Return the credential status history (revocations and reinstatements),
+    /// oldest first. Holds at most `MAX_STATUS_HISTORY` entries.
+    pub fn get_status_history(env: Env, wallet: Address) -> Result<Vec<StatusChange>, Error> {
+        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
+        let insurer_key = DataKey::Insurer(wallet.clone());
+        if !env.storage().persistent().has(&insurer_key) {
+            return Err(Error::InsurerNotFound);
+        }
+        let key = DataKey::StatusHistory(wallet);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env)))
+    }
+
+    fn append_status_change(env: &Env, wallet: &Address, change: StatusChange) {
+        let key = DataKey::StatusHistory(wallet.clone());
+        let mut history: Vec<StatusChange> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        while history.len() >= MAX_STATUS_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(change);
+        env.storage().persistent().set(&key, &history);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 
     fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
@@ -749,7 +821,9 @@ impl InsurerRegistry {
 
     /// Revoke an insurer's credential, recording the reason and revoking authority (#494).
     ///
-    /// Only the registry admin may revoke an insurer credential.
+    /// Only the registry admin may revoke an insurer credential. Revoking an
+    /// already revoked insurer fails with `AlreadyRevoked`, leaving the original
+    /// revocation record unchanged. Each revocation is appended to the status history.
     ///
     /// # Arguments
     /// * `admin`  - Must be the registry admin.
@@ -772,6 +846,9 @@ impl InsurerRegistry {
             .persistent()
             .get(&key)
             .ok_or(Error::InsurerNotFound)?;
+        if insurer.credential.revoked_at.is_some() {
+            return Err(Error::AlreadyRevoked);
+        }
 
         let now = env.ledger().timestamp();
         insurer.credential.revoked_at = Some(now);
@@ -779,6 +856,16 @@ impl InsurerRegistry {
         insurer.credential.revoked_by = Some(admin.clone());
         env.storage().persistent().set(&key, &insurer);
         ttl_config::extend_critical_ttl(&env, &key);
+        Self::append_status_change(
+            &env,
+            &wallet,
+            StatusChange {
+                revoked: true,
+                reason: Some(reason.clone()),
+                by: admin.clone(),
+                at: now,
+            },
+        );
 
         env.events().publish(
             (symbol_short!("cred_rev"), wallet, admin),
