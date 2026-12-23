@@ -200,7 +200,16 @@ Examples of constructor arguments for the migrated contracts:
 | `referral` | `--admin <address> --provider_registry <address>` |
 | `telemedicine` | `--admin <address>` |
 
-`scripts/deploy_all.sh` forwards `DEPLOY_CONSTRUCTOR_ARGS` verbatim after `--`.
+`scripts/deploy_all.sh` reads each contract's constructor arguments from
+`deployments/<network>.constructor-args.json` (testnet's is checked in). Values of the form
+`${VAR}` come from the environment (`ADMIN_ADDRESS` defaults to the deploying identity's
+address, `TREASURY_ADDRESS` to `ADMIN_ADDRESS`, `FEE_TOKEN_ADDRESS` to the native XLM asset
+contract), and `@<contract>` resolves to that contract's ID in `deployments/<network>.json`
+or from earlier in the same run. `DEPLOY_CONSTRUCTOR_ARGS_<CONTRACT>` overrides a contract's
+entry, and `DEPLOY_CONSTRUCTOR_ARGS` is forwarded verbatim after `--` for contracts with no
+entry. Before building or submitting anything, the script checks every selected contract and
+stops with the contract's name if a required argument is missing. Use `--contracts a,b` to
+deploy a subset; the `Deploy to Testnet` workflow calls the script this way.
 
 ### Post-deployment verification
 

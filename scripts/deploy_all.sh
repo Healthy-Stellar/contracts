@@ -16,6 +16,9 @@ LIST_CONTRACTS_ONLY=false
 CLI_BIN="${CLI_BIN:-stellar}"
 TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32v1-none/release}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
+CONTRACTS_FILTER="${DEPLOY_CONTRACTS:-}"
+CONSTRUCTOR_CONFIG="${CONSTRUCTOR_CONFIG:-}"
+SUMMARY_FILE="${SUMMARY_FILE:-}"
 GIT_SHA="$(cd "$REPO_ROOT" && git rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
 DEPLOYMENT_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 CLI_VERSION=""
@@ -25,31 +28,35 @@ DEPLOYED_ID=""
 DEPLOYED_WASM=""
 DEPLOYED_OPTIMIZED=false
 
+# A Stellar contract address: "C" followed by 55 base32 characters.
+CONTRACT_ID_REGEX='^C[A-Z2-7]{55}$'
+
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Deploy all Healthy Stellar contracts in dependency order and write
-deployments/<network>.json (schema documented in DEPLOYMENT.md).
-
-A rerun resumes from the existing manifest: contracts whose contract_id is
-recorded and whose WASM hash is unchanged are skipped and keep their IDs.
+Deploy Healthy Stellar contracts in dependency order and write
+deployments/<network>.json.
 
 Options:
-  --network <name>           Stellar network name (default: testnet)
-  --identity <name>          Stellar CLI source identity (default: STELLAR_IDENTITY or default)
-  --admin-address <address>  Admin address for initialize calls
-  --dry-run                  Print the deployment plan without building, submitting txs
-                             or writing the manifest
-  --force                    Ignore the existing manifest and redeploy every contract
-                             (the old manifest is backed up first)
-  --check-contracts          Only check CONTRACTS/EXCLUDED against cargo metadata, then exit
-  --list-contracts           Print the CONTRACTS list in deployment order, then exit
-  --skip-build               Use existing WASM artifacts
-  --skip-optimize            Skip WASM optimization step
-  --skip-init                Deprecated no-op: contracts configure themselves in __constructor
-  --cli-bin <binary>         Stellar CLI binary (default: stellar)
-  -h, --help                 Show this help text
+  --network <name>              Stellar network name (default: testnet)
+  --identity <name>             Stellar CLI source identity (default: STELLAR_IDENTITY or default)
+  --admin-address <address>     Admin address for constructor arguments
+                                (default: the address of --identity)
+  --contracts <a,b,...>         Deploy only these contracts (default: all)
+  --constructor-config <file>   JSON file with per-contract constructor arguments
+                                (default: deployments/<network>.constructor-args.json, if present)
+  --summary-file <file>         Write a markdown deployment summary to this file
+  --dry-run                     Print the deployment plan without building or submitting txs
+  --skip-build                  Use existing WASM artifacts
+  --skip-optimize               Skip WASM optimization step
+  --skip-init                   Deprecated no-op: contracts configure themselves in __constructor
+  --cli-bin <binary>            Stellar CLI binary (default: stellar)
+  -h, --help                    Show this help text
+
+Constructor arguments are checked for every selected contract before anything
+is built or submitted. The script exits non-zero if any contract fails to
+build or deploy.
 EOF
 }
 
@@ -77,6 +84,30 @@ while [[ $# -gt 0 ]]; do
             ;;
         --admin-address=*)
             ADMIN_ADDRESS="${1#*=}"
+            shift
+            ;;
+        --contracts)
+            CONTRACTS_FILTER="$2"
+            shift 2
+            ;;
+        --contracts=*)
+            CONTRACTS_FILTER="${1#*=}"
+            shift
+            ;;
+        --constructor-config)
+            CONSTRUCTOR_CONFIG="$2"
+            shift 2
+            ;;
+        --constructor-config=*)
+            CONSTRUCTOR_CONFIG="${1#*=}"
+            shift
+            ;;
+        --summary-file)
+            SUMMARY_FILE="$2"
+            shift 2
+            ;;
+        --summary-file=*)
+            SUMMARY_FILE="${1#*=}"
             shift
             ;;
         --dry-run)
@@ -123,10 +154,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Workspace crates with a `cdylib` target, in dependency order. Every entry
-# must be a deployable contract: library-only crates (ttl-config, shared) do
-# not produce a WASM and must not be listed. validate_contract_list checks
-# this list against `cargo metadata` on every run.
+# Deployment order: every contract comes after the contracts whose IDs its
+# constructor takes (see deployments/<network>.constructor-args.json).
 CONTRACTS=(
     access-control
     provider-registry
@@ -141,6 +170,7 @@ CONTRACTS=(
     zk-eligibility-verifier
     prescription-management
     emergency-medical-info
+    financial-records
     medical-claims
     referral
     lab-management
@@ -163,11 +193,6 @@ CONTRACTS=(
     hai-tracking
     medical-device-tracking
     telemedicine
-    financial-records
-    scholarship-fund
-    liquidity-pool
-    nft-badges
-    governance-voting
     multisig-governance
     upgrade-governance
 )
@@ -206,7 +231,7 @@ compute_wasm_hash() {
     fi
 }
 
-in_list() {
+contains() {
     local needle="$1"
     shift
     local item
@@ -216,122 +241,176 @@ in_list() {
     return 1
 }
 
-# Check CONTRACTS and EXCLUDED against the workspace's cdylib crates:
-# - every CONTRACTS entry is a workspace crate with a cdylib target;
-# - no crate is listed twice;
-# - every workspace cdylib crate is either deployed or explicitly excluded.
-validate_contract_list() {
-    require_cmd cargo
-    require_cmd jq
+# A crate that builds a contract WASM (library crates such as `shared` and
+# `ttl-config` have nothing to deploy).
+is_contract_crate() {
+    local cargo_toml="${REPO_ROOT}/contracts/$1/Cargo.toml"
+    [[ -f "$cargo_toml" ]] && grep -q 'cdylib' "$cargo_toml"
+}
 
-    local metadata
-    metadata="$(cargo metadata --no-deps --format-version 1 --manifest-path "${REPO_ROOT}/Cargo.toml")" \
-        || die "cargo metadata failed"
+# True when the contract's `__constructor` takes arguments besides `env`.
+requires_constructor_args() {
+    local src="${REPO_ROOT}/contracts/$1/src"
+    grep -rqs 'fn __constructor' "$src" || return 1
+    ! grep -rqsE 'fn __constructor\([[:space:]]*_?env: Env[[:space:]]*\)' "$src"
+}
 
-    local -a workspace_crates=()
-    local -a cdylib_crates=()
-    mapfile -t workspace_crates < <(jq -r '.packages[].name' <<<"$metadata" | sort -u)
-    mapfile -t cdylib_crates < <(
-        jq -r '.packages[]
-            | select(any(.targets[]; any(.kind[]; . == "cdylib")))
-            | .name' <<<"$metadata" | sort -u
-    )
+# Update deployments/<network>.json in place: keep the contracts recorded by
+# earlier runs and add or replace the one given.
+#   update_manifest <status> [<contract> <contract_id> <wasm_hash>]
+update_manifest() {
+    python3 - "$MANIFEST" "$NETWORK" "$DEPLOYMENT_TIMESTAMP" "$GIT_SHA" "$@" <<'PY'
+import json
+import sys
 
-    local -a excluded_names=()
-    local entry
-    for entry in ${EXCLUDED[@]+"${EXCLUDED[@]}"}; do
-        [[ "$entry" == *"|"?* ]] || { log "EXCLUDED entry '${entry}' has no reason (expected '<crate>|<reason>')"; return 1; }
-        excluded_names+=("${entry%%|*}")
-    done
+path, network, deployed_at, git_sha, status, *entry = sys.argv[1:]
+try:
+    with open(path) as f:
+        existing = json.load(f)
+except (OSError, ValueError):
+    existing = {}
+contracts = existing.get("contracts")
+if not isinstance(contracts, dict):
+    contracts = {}
+if entry:
+    name, contract_id, wasm_hash = entry
+    contracts[name] = {"contract_id": contract_id, "wasm_hash": wasm_hash, "git_sha": git_sha}
+manifest = {
+    "network": network,
+    "deployed_at": deployed_at,
+    "git_sha": git_sha,
+    "status": status,
+    "contracts": contracts,
+}
+with open(path, "w") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+PY
+}
 
-    local errors=0
-    local -A seen=()
-    local contract
-    for contract in "${CONTRACTS[@]}" ${excluded_names[@]+"${excluded_names[@]}"}; do
-        if [[ -n "${seen[$contract]:-}" ]]; then
-            log "'${contract}' is listed more than once in CONTRACTS/EXCLUDED"
-            errors=$((errors + 1))
+# Resolve a contract's entry in the constructor config into CLI arguments,
+# written NUL-separated to stdout.
+#   resolve_config_args <contract> <check|resolve> [<contract deployed earlier in this run>...]
+# Exit status: 0 resolved, 1 missing values (reported on stderr), 3 no entry.
+resolve_config_args() {
+    local contract="$1"
+    local mode="$2"
+    shift 2
+    python3 - "$CONSTRUCTOR_CONFIG" "$MANIFEST" "$contract" "$mode" "$@" <<'PY'
+import json
+import os
+import re
+import sys
+
+config_path, manifest_path, contract, mode, *planned = sys.argv[1:]
+with open(config_path) as f:
+    config = json.load(f)
+if contract not in config:
+    sys.exit(3)
+
+deployed = {}
+try:
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    for name, entry in (manifest.get("contracts") or {}).items():
+        contract_id = entry.get("contract_id", "") if isinstance(entry, dict) else ""
+        if re.fullmatch(r"C[A-Z2-7]{55}", contract_id or ""):
+            deployed[name] = contract_id
+except (OSError, ValueError):
+    pass
+
+errors = []
+
+def resolve(value, param):
+    if isinstance(value, str):
+        if value.startswith("@"):
+            ref = value[1:]
+            if ref in deployed:
+                return deployed[ref]
+            if mode == "check" and ref in planned:
+                return value
+            errors.append(
+                f"--{param} needs the {ref} contract ID, but {ref} is not in {manifest_path}"
+                + (" and is not deployed earlier in this run" if mode == "check" else "")
+            )
+            return value
+
+        def from_env(match):
+            name = match.group(1)
+            if not os.environ.get(name):
+                errors.append(f"--{param} needs environment variable {name}, which is not set")
+                return ""
+            return os.environ[name]
+
+        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", from_env, value)
+    if isinstance(value, list):
+        return [resolve(item, param) for item in value]
+    return value
+
+args = []
+for param, value in config[contract].items():
+    resolved = resolve(value, param)
+    args += [f"--{param}", resolved if isinstance(resolved, str) else json.dumps(resolved)]
+
+if errors:
+    for error in errors:
+        print(f"[deploy-all] error: {contract}: {error}", file=sys.stderr)
+    sys.exit(1)
+if mode == "resolve":
+    sys.stdout.write("".join(arg + "\0" for arg in args))
+PY
+}
+
+# Write a contract's constructor arguments, NUL-separated, to <out>.
+#   constructor_args <contract> <check|resolve> <out> [<contract deployed earlier in this run>...]
+#
+# Sources, in order of precedence:
+#   1. DEPLOY_CONSTRUCTOR_ARGS_<CONTRACT> (contract name upper-cased with `-`
+#      replaced by `_`), e.g.
+#        DEPLOY_CONSTRUCTOR_ARGS_REHABILITATION_SERVICES="--admin G... --provider_registry C..."
+#   2. The contract's entry in the constructor config
+#      (deployments/<network>.constructor-args.json by default).
+#   3. DEPLOY_CONSTRUCTOR_ARGS, applied to any contract without one of the above.
+# A contract whose `__constructor` takes arguments but has none of these is an error.
+constructor_args() {
+    local contract="$1"
+    local mode="$2"
+    local out="$3"
+    shift 3
+
+    local contract_ctor_var
+    contract_ctor_var="DEPLOY_CONSTRUCTOR_ARGS_${contract//-/_}"
+    contract_ctor_var="$(printf '%s' "$contract_ctor_var" | tr '[:lower:]' '[:upper:]')"
+    local -a words=()
+
+    if [[ -n "${!contract_ctor_var:-}" ]]; then
+        # shellcheck disable=SC2206
+        words=(${!contract_ctor_var})
+        printf '%s\0' "${words[@]}" > "$out"
+        return 0
+    fi
+
+    if [[ -n "$CONSTRUCTOR_CONFIG" ]]; then
+        local status=0
+        resolve_config_args "$contract" "$mode" "$@" > "$out" || status=$?
+        if [[ $status -ne 3 ]]; then
+            return "$status"
         fi
-        seen[$contract]=1
+    fi
 
-        if ! in_list "$contract" "${workspace_crates[@]}"; then
-            log "'${contract}' is not a workspace crate"
-            errors=$((errors + 1))
-        elif ! in_list "$contract" ${cdylib_crates[@]+"${cdylib_crates[@]}"}; then
-            log "'${contract}' is not a cdylib crate (library crates produce no WASM to deploy)"
-            errors=$((errors + 1))
-        fi
-    done
+    : > "$out"
+    if [[ -n "${DEPLOY_CONSTRUCTOR_ARGS:-}" ]]; then
+        # shellcheck disable=SC2206
+        words=(${DEPLOY_CONSTRUCTOR_ARGS})
+        printf '%s\0' "${words[@]}" > "$out"
+        return 0
+    fi
 
-    local crate
-    for crate in ${cdylib_crates[@]+"${cdylib_crates[@]}"}; do
-        if [[ -z "${seen[$crate]:-}" ]]; then
-            log "workspace cdylib crate '${crate}' is in neither CONTRACTS nor EXCLUDED"
-            errors=$((errors + 1))
-        fi
-    done
-
-    if [[ $errors -gt 0 ]]; then
-        log "contract list check failed with ${errors} problem(s)"
+    if requires_constructor_args "$contract"; then
+        log "error: ${contract}: __constructor takes arguments, but none are configured." \
+            "Add \"${contract}\" to ${CONSTRUCTOR_CONFIG:-a constructor config (--constructor-config)} or set ${contract_ctor_var}."
         return 1
     fi
-    log "contract list check passed: ${#CONTRACTS[@]} deployed, ${#excluded_names[@]} excluded"
-}
-
-# Load the contracts recorded in an existing manifest (a JSON object keyed by
-# crate name), or an empty object if there is none.
-load_existing_contracts() {
-    local manifest="$1"
-    if [[ ! -f "$manifest" ]]; then
-        printf '{}'
-        return
-    fi
-    jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 \
-        || die "existing manifest is not valid JSON: ${manifest} (rerun with --force to start over)"
-    jq -c '.contracts // {} | if type == "object" then . else {} end' "$manifest"
-}
-
-recorded_field() {
-    local contract="$1"
-    local field="$2"
-    jq -r --arg c "$contract" --arg f "$field" '.[$c][$f] // empty' <<<"$CONTRACTS_JSON"
-}
-
-record_contract() {
-    local contract="$1"
-    local contract_id="$2"
-    local wasm_hash="$3"
-    local git_sha="$4"
-    CONTRACTS_JSON="$(jq -c \
-        --arg c "$contract" \
-        --arg id "$contract_id" \
-        --arg hash "$wasm_hash" \
-        --arg sha "$git_sha" \
-        '.[$c] = {contract_id: $id, wasm_hash: $hash, git_sha: $sha}' <<<"$CONTRACTS_JSON")"
-}
-
-# Write the manifest atomically: render to a temporary file in the same
-# directory, then mv it into place so an interrupted run never leaves a
-# truncated manifest behind.
-write_manifest() {
-    local manifest="$1"
-    local status="$2"
-    local tmp
-    tmp="$(mktemp "${manifest}.tmp.XXXXXX")"
-
-    if ! jq -n \
-        --arg network "$NETWORK" \
-        --arg deployed_at "$DEPLOYED_AT" \
-        --arg git_sha "$GIT_SHA" \
-        --arg status "$status" \
-        --argjson contracts "$CONTRACTS_JSON" \
-        '{network: $network, deployed_at: $deployed_at, git_sha: $git_sha, status: $status, contracts: $contracts}' \
-        > "$tmp"; then
-        rm -f "$tmp"
-        die "failed to render manifest ${manifest}"
-    fi
-
-    mv -f "$tmp" "$manifest"
 }
 
 # Produce an up-to-date <name>.optimized.wasm next to <name>.wasm.
@@ -348,26 +427,37 @@ optimize_wasm() {
         return 0
     fi
 
-    log "optimizing WASM: $(basename "$wasm_path")"
-    rm -f "$optimized_path"
-    if ! "$CLI_BIN" contract optimize --wasm "$wasm_path" --wasm-out "$optimized_path" >&2; then
-        rm -f "$optimized_path"
-        log "warning: optimization failed, using unoptimized WASM"
-        return 1
+    if [[ ! -f "$optimized_path" || "$wasm_path" -nt "$optimized_path" ]]; then
+        log "optimizing WASM: $(basename "$wasm_path")"
+        # stdout goes to stderr: deploy_contract's stdout is reserved for the contract ID.
+        "$CLI_BIN" contract optimize --wasm "$wasm_path" --wasm-out "$optimized_path" >&2 || {
+            log "warning: optimization failed, using unoptimized WASM"
+            rm -f "$optimized_path"
+            return 0
+        }
     fi
 
     [[ -f "$optimized_path" ]]
 }
 
-# Deploy one contract. Sets DEPLOYED_ID, DEPLOYED_WASM (the file that was
-# uploaded) and DEPLOYED_OPTIMIZED. Call it directly, not in $(...), so those
-# variables reach the caller.
+# Deploy one contract and print its validated contract ID on stdout. The CLI's
+# own output and errors go to stderr and are never taken as the ID.
+# Exit status: 0 deployed, 1 deploy failed, 2 WASM missing, 3 constructor arguments missing.
 deploy_contract() {
     local contract="$1"
     local wasm_path
     wasm_path="$(wasm_path_for "$contract")"
 
-    [[ -f "$wasm_path" ]] || die "missing WASM for ${contract}: ${wasm_path}"
+    if [[ "$DRY_RUN" == true ]]; then
+        log "would deploy ${contract} from ${wasm_path}"
+        printf 'DRY_RUN_%s\n' "${contract//-/_}"
+        return 0
+    fi
+
+    if [[ ! -f "$wasm_path" ]]; then
+        log "error: missing WASM for ${contract}: ${wasm_path}"
+        return 2
+    fi
 
     # Deploy the optimized WASM only when it was (re)built from the current
     # source; with --skip-optimize always deploy the unoptimized WASM.
@@ -378,36 +468,75 @@ deploy_contract() {
     fi
     DEPLOYED_WASM="$deploy_wasm"
 
-    log "deploying ${contract} from $(basename "$deploy_wasm")"
-
     # Contracts migrated to `__constructor` bind their configuration atomically
-    # as part of contract creation (they no longer expose `initialize`). Pass
-    # their constructor arguments after `--`, e.g.:
-    #   DEPLOY_CONSTRUCTOR_ARGS="--admin G..." ./scripts/deploy_all.sh
-    #
-    # Per-contract constructor arguments can be supplied via
-    # DEPLOY_CONSTRUCTOR_ARGS_<CONTRACT> (contract name upper-cased with `-`
-    # replaced by `_`), e.g.:
-    #   DEPLOY_CONSTRUCTOR_ARGS_REHABILITATION_SERVICES="--admin G... --provider_registry C..."
-    # These take precedence over the global DEPLOY_CONSTRUCTOR_ARGS.
-    local -a ctor_args=()
-    local contract_ctor_var
-    contract_ctor_var="DEPLOY_CONSTRUCTOR_ARGS_${contract//-/_}"
-    contract_ctor_var="${contract_ctor_var^^}"
-    local contract_ctor_args="${!contract_ctor_var:-}"
-    if [[ -z "$contract_ctor_args" ]]; then
-        contract_ctor_args="${DEPLOY_CONSTRUCTOR_ARGS:-}"
+    # as part of contract creation (they no longer expose `initialize`); their
+    # arguments are passed after `--`.
+    local args_file
+    args_file="$(mktemp)"
+    if ! constructor_args "$contract" resolve "$args_file"; then
+        rm -f "$args_file"
+        return 3
     fi
-    if [[ -n "$contract_ctor_args" ]]; then
-        # shellcheck disable=SC2206
-        ctor_args=(${contract_ctor_args})
+    local -a ctor_args=()
+    local arg
+    while IFS= read -r -d '' arg; do
+        ctor_args+=("$arg")
+    done < "$args_file"
+    rm -f "$args_file"
+
+    local -a deploy_cmd=(
+        "$CLI_BIN" contract deploy
+        --network "$NETWORK"
+        --source "$IDENTITY"
+        --wasm "$deploy_wasm"
+    )
+    if [[ ${#ctor_args[@]} -gt 0 ]]; then
+        deploy_cmd+=(-- "${ctor_args[@]}")
     fi
 
-    DEPLOYED_ID="$("$CLI_BIN" contract deploy \
-        --network "$NETWORK" \
-        --source "$IDENTITY" \
-        --wasm "$deploy_wasm" \
-        ${ctor_args:+-- "${ctor_args[@]}"})"
+    log "deploying ${contract}"
+    local output
+    if ! output="$("${deploy_cmd[@]}")"; then
+        log "error: deployment of ${contract} failed"
+        return 1
+    fi
+
+    local contract_id
+    contract_id="$(printf '%s\n' "$output" | awk 'NF { line = $0 } END { print line }' | tr -d '[:space:]')"
+    if [[ ! "$contract_id" =~ $CONTRACT_ID_REGEX ]]; then
+        log "error: deployment of ${contract} did not return a valid contract ID (got: ${contract_id:-<empty>})"
+        return 1
+    fi
+
+    printf '%s\n' "$contract_id"
+}
+
+SUMMARY_ROWS=()
+SUCCEEDED=0
+FAILED=0
+
+record() {
+    SUMMARY_ROWS+=("| $1 | $2 | $3 |")
+}
+
+record_failure() {
+    record "$1" "$2" "-"
+    FAILED=$((FAILED + 1))
+}
+
+write_summary() {
+    [[ -n "$SUMMARY_FILE" ]] || return 0
+    {
+        printf '## Deployment Summary (%s)\n\n' "$NETWORK"
+        printf '**Deployed at:** %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        printf '**Commit:** %s\n\n' "$GIT_SHA"
+        printf '| Contract | Status | Contract ID |\n'
+        printf '|----------|--------|-------------|\n'
+        if [[ ${#SUMMARY_ROWS[@]} -gt 0 ]]; then
+            printf '%s\n' "${SUMMARY_ROWS[@]}"
+        fi
+        printf '\n**Succeeded:** %d, **Failed:** %d\n' "$SUCCEEDED" "$FAILED"
+    } > "$SUMMARY_FILE"
 }
 
 cd "$REPO_ROOT"
@@ -427,92 +556,128 @@ fi
 
 mkdir -p "$MANIFEST_DIR"
 MANIFEST="${MANIFEST_DIR}/${NETWORK}.json"
-MANIFEST_SIG="${MANIFEST_DIR}/${NETWORK}.json.sig"
 
-if [[ "$FORCE" == true ]]; then
-    CONTRACTS_JSON='{}'
-    DEPLOYED_AT="$DEPLOYMENT_TIMESTAMP"
-    if [[ -f "$MANIFEST" && "$DRY_RUN" == false ]]; then
-        backup="${MANIFEST}.bak.$(date -u +'%Y%m%dT%H%M%SZ')"
-        cp -p "$MANIFEST" "$backup"
-        log "--force: backed up existing manifest to ${backup}"
-    fi
+if [[ -z "$CONSTRUCTOR_CONFIG" && -f "${MANIFEST_DIR}/${NETWORK}.constructor-args.json" ]]; then
+    CONSTRUCTOR_CONFIG="${MANIFEST_DIR}/${NETWORK}.constructor-args.json"
+fi
+if [[ -n "$CONSTRUCTOR_CONFIG" && ! -f "$CONSTRUCTOR_CONFIG" ]]; then
+    die "constructor config not found: ${CONSTRUCTOR_CONFIG}"
+fi
+
+# Values the constructor config may reference as ${VAR}.
+if [[ -z "${ADMIN_ADDRESS:-}" ]] && command -v "$CLI_BIN" >/dev/null 2>&1; then
+    ADMIN_ADDRESS="$("$CLI_BIN" keys address "$IDENTITY" 2>/dev/null || true)"
+fi
+export ADMIN_ADDRESS="${ADMIN_ADDRESS:-}"
+export TREASURY_ADDRESS="${TREASURY_ADDRESS:-$ADMIN_ADDRESS}"
+if [[ -z "${FEE_TOKEN_ADDRESS:-}" ]] && command -v "$CLI_BIN" >/dev/null 2>&1; then
+    # Default fee token: the network's native XLM asset contract.
+    FEE_TOKEN_ADDRESS="$("$CLI_BIN" contract id asset --asset native --network "$NETWORK" 2>/dev/null || true)"
+fi
+export FEE_TOKEN_ADDRESS="${FEE_TOKEN_ADDRESS:-}"
+
+# Pick the contracts to deploy, keeping dependency order.
+SELECTED=()
+if [[ -z "$CONTRACTS_FILTER" ]]; then
+    SELECTED=("${CONTRACTS[@]}")
 else
-    CONTRACTS_JSON="$(load_existing_contracts "$MANIFEST")"
-    DEPLOYED_AT="$(jq -r '.deployed_at // empty' "$MANIFEST" 2>/dev/null || true)"
-    if [[ -z "$DEPLOYED_AT" || "$CONTRACTS_JSON" == '{}' ]]; then
-        DEPLOYED_AT="$DEPLOYMENT_TIMESTAMP"
+    REQUESTED=()
+    IFS=',' read -ra requested_raw <<< "$CONTRACTS_FILTER"
+    for name in "${requested_raw[@]}"; do
+        name="$(printf '%s' "$name" | xargs)" # trim whitespace
+        [[ -n "$name" ]] && REQUESTED+=("$name")
+    done
+    if [[ ${#REQUESTED[@]} -eq 0 ]]; then
+        die "--contracts was given but names no contracts"
     fi
-    recorded_count="$(jq 'length' <<<"$CONTRACTS_JSON")"
-    if [[ "$recorded_count" -gt 0 ]]; then
-        log "resuming from ${MANIFEST} (${recorded_count} contract(s) recorded)"
-    fi
-fi
-
-if [[ "$DRY_RUN" == false && "$SKIP_BUILD" == false ]]; then
-    log "building workspace WASM artifacts"
-    cargo build --target wasm32v1-none --release --workspace
-fi
-
-log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN} force=${FORCE}"
-
-# The manifest is marked in_progress only once a contract is actually about to
-# be deployed, so a rerun that deploys nothing (or stops on a changed WASM
-# hash) leaves a complete manifest complete.
-MARKED_IN_PROGRESS=false
-DEPLOYED_COUNT=0
-SKIPPED_COUNT=0
-for contract in "${CONTRACTS[@]}"; do
-    wasm_path="$(wasm_path_for "$contract")"
-    wasm_hash="$(compute_wasm_hash "$wasm_path")"
-    recorded_id="$(recorded_field "$contract" contract_id)"
-    recorded_hash="$(recorded_field "$contract" wasm_hash)"
-
-    if [[ -n "$recorded_id" ]]; then
-        if [[ -n "$wasm_hash" && "$recorded_hash" == "$wasm_hash" ]]; then
-            log "skipping ${contract}: already deployed as ${recorded_id} with unchanged WASM"
-            SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    for contract in "${CONTRACTS[@]}"; do
+        if contains "$contract" "${REQUESTED[@]}"; then
+            SELECTED+=("$contract")
+        fi
+    done
+    for name in "${REQUESTED[@]}"; do
+        if [[ ${#SELECTED[@]} -gt 0 ]] && contains "$name" "${SELECTED[@]}"; then
             continue
         fi
-        if [[ "$DRY_RUN" == true && -z "$wasm_hash" ]]; then
-            log "would skip ${contract} if its built WASM matches recorded hash ${recorded_hash} (${recorded_id})"
-            SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
-            continue
+        if is_contract_crate "$name"; then
+            SELECTED+=("$name")
+        else
+            log "warning: ${name} is not a deployable contract crate, skipping"
+            record "$name" "⚠️ Not a contract" "-"
         fi
-        die "${contract} is recorded as ${recorded_id} but its WASM hash changed (${recorded_hash:-none} -> ${wasm_hash:-missing}); upgrade it through upgrade-governance, or rerun with --force to redeploy everything"
-    fi
+    done
+fi
 
-    if [[ "$DRY_RUN" == true ]]; then
-        log "would deploy ${contract} from ${wasm_path}"
-        DEPLOYED_COUNT=$((DEPLOYED_COUNT + 1))
-        continue
-    fi
+log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN}"
+log "contracts: ${SELECTED[*]:-<none>}"
+log "constructor config: ${CONSTRUCTOR_CONFIG:-<none>}"
 
-    if [[ "$MARKED_IN_PROGRESS" == false ]]; then
-        write_manifest "$MANIFEST" "in_progress"
-        MARKED_IN_PROGRESS=true
-    fi
-
-    contract_id="$(deploy_contract "$contract")"
-    contract_id="$(printf '%s' "$contract_id" | tail -n 1 | tr -d '[:space:]')"
-    [[ -n "$contract_id" ]] || die "deploy of ${contract} returned no contract ID"
-
-    record_contract "$contract" "$contract_id" "$wasm_hash" "$GIT_SHA"
-    write_manifest "$MANIFEST" "in_progress"
-    DEPLOYED_COUNT=$((DEPLOYED_COUNT + 1))
-done
-
-# doctor-registry is consulted by provider-registry / actor_verification for
-# provider authorization. rehabilitation-services now binds its admin and
-# provider-registry via `__constructor(admin, provider_registry)`. Both are
-# deployed above in dependency order; supply their constructor arguments via
-# DEPLOY_CONSTRUCTOR_ARGS_DOCTOR_REGISTRY and
-# DEPLOY_CONSTRUCTOR_ARGS_REHABILITATION_SERVICES respectively.
-
-if [[ "$DRY_RUN" == true ]]; then
-    log "dry run: would deploy ${DEPLOYED_COUNT}, skip ${SKIPPED_COUNT}; manifest not written"
+if [[ ${#SELECTED[@]} -eq 0 ]]; then
+    log "nothing to deploy"
+    write_summary
     exit 0
 fi
 
-write_manifest "$MANIFEST" "complete"
-log "deployment complete: ${MANIFEST} (deployed ${DEPLOYED_COUNT}, skipped ${SKIPPED_COUNT})"
+# Preflight: check every contract's constructor arguments before anything is
+# built or submitted, so a missing value fails fast with the contract's name.
+PLANNED=()
+PREFLIGHT_ERRORS=0
+for contract in "${SELECTED[@]}"; do
+    if ! constructor_args "$contract" check /dev/null ${PLANNED[@]+"${PLANNED[@]}"}; then
+        PREFLIGHT_ERRORS=$((PREFLIGHT_ERRORS + 1))
+        record "$contract" "❌ Missing constructor arguments" "-"
+    fi
+    PLANNED+=("$contract")
+done
+if [[ $PREFLIGHT_ERRORS -gt 0 ]]; then
+    FAILED=$PREFLIGHT_ERRORS
+    write_summary
+    die "constructor arguments are missing for ${PREFLIGHT_ERRORS} contract(s); nothing was built or deployed"
+fi
+
+if [[ "$DRY_RUN" == false ]]; then
+    update_manifest "in_progress"
+fi
+
+for contract in "${SELECTED[@]}"; do
+    if [[ "$DRY_RUN" == false && "$SKIP_BUILD" == false ]]; then
+        log "building ${contract}"
+        if ! cargo build --target wasm32-unknown-unknown --release --package "$contract"; then
+            log "error: build failed for ${contract}"
+            record_failure "$contract" "❌ Build Failed"
+            continue
+        fi
+    fi
+
+    status=0
+    contract_id="$(deploy_contract "$contract")" || status=$?
+    case "$status" in
+        0)
+            SUCCEEDED=$((SUCCEEDED + 1))
+            record "$contract" "✅ Success" "\`${contract_id}\`"
+            if [[ "$DRY_RUN" == false ]]; then
+                update_manifest "in_progress" "$contract" "$contract_id" \
+                    "$(compute_wasm_hash "$(wasm_path_for "$contract")")"
+                printf '%s\n' "$contract_id" > "${MANIFEST_DIR}/${contract}_${NETWORK}.txt"
+            fi
+            ;;
+        2) record_failure "$contract" "❌ WASM Not Found" ;;
+        3) record_failure "$contract" "❌ Missing constructor arguments" ;;
+        *) record_failure "$contract" "❌ Deploy Failed" ;;
+    esac
+done
+
+if [[ "$DRY_RUN" == false ]]; then
+    if [[ $FAILED -gt 0 ]]; then
+        update_manifest "INCOMPLETE"
+    else
+        update_manifest "COMPLETE"
+    fi
+fi
+write_summary
+
+log "succeeded: ${SUCCEEDED}, failed: ${FAILED}"
+if [[ $FAILED -gt 0 ]]; then
+    die "${FAILED} contract(s) failed to build or deploy"
+fi
+log "deployment complete: ${MANIFEST}"

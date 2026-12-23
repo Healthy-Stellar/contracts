@@ -19,13 +19,21 @@ on:
           - mainnet
           - testnet
       ledgers_to_extend:
-        description: "Number of ledgers to extend TTLs by"
+        description: "Number of ledgers to extend TTLs by (empty = DEFAULT_LEDGERS_TO_EXTEND in scripts/ttl-defaults.sh, ~120 days)"
         required: false
-        default: "2000000"
+        default: ""
         type: string
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned stellar-cli release (renamed from soroban-cli); keep in step with wasm-size-check.yml
+  STELLAR_CLI_VERSION: 22.0.1
+
+# Explicit `shell: bash` runs steps with `-eo pipefail`, so a failing command
+# in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
 
 permissions:
   contents: read
@@ -107,9 +115,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Stellar CLI
+      - name: Install stellar-cli
         run: |
-          cargo install --locked stellar-cli || echo "stellar-cli already installed"
+          curl -sSfL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C /usr/local/bin
+          VERSION_OUTPUT="$(stellar --version)"
+          echo "$VERSION_OUTPUT"
+          if [[ "$VERSION_OUTPUT" != *"$STELLAR_CLI_VERSION"* ]]; then
+            echo "::error::Installed stellar-cli does not report the pinned version ${STELLAR_CLI_VERSION}."
+            exit 1
+          fi
 
       # `--secret-key` is a boolean "prompt for the key" flag, not a value
       # option. The CLI reads the key from SOROBAN_SECRET_KEY instead, which
@@ -117,28 +132,34 @@ jobs:
       - name: Configure identity
         env:
           STELLAR_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
+          # `stellar keys add --secret-key` is a flag; the CLI reads the key itself from the environment.
           SOROBAN_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
         run: |
           if [ -z "$STELLAR_SECRET_KEY" ]; then
             echo "::error::STELLAR_SECRET_KEY secret is not configured."
             exit 1
           fi
-          stellar keys add extender
-
-      - name: Show extender address
-        run: |
-          echo "Extender address: $(stellar keys address extender)"
+          stellar keys add extender --secret-key
 
       - name: Extend TTLs for all deployed contracts
         env:
           NETWORK: ${{ needs.ttl-monitoring.outputs.network }}
-          LEDGERS_TO_EXTEND: ${{ github.event.inputs.ledgers_to_extend || '2000000' }}
+          LEDGERS_TO_EXTEND: ${{ github.event.inputs.ledgers_to_extend }}
         run: |
-          # Extract .contracts[].contract_id with the same parser that
-          # scripts/extend-ttls.sh uses (checked in CI against a fixture).
-          CONTRACT_IDS=$(./scripts/extend-ttls.sh \
-            --manifest "deployments/${NETWORK}.json" \
-            --list-ids)
+          # Same default as scripts/extend-ttls.sh (defined once in scripts/ttl-defaults.sh).
+          source scripts/ttl-defaults.sh
+          LEDGERS_TO_EXTEND="${LEDGERS_TO_EXTEND:-$DEFAULT_LEDGERS_TO_EXTEND}"
+          export MANIFEST="deployments/${NETWORK}.json"
+
+          # Extract contract IDs - skip metadata keys that start with "_".
+          CONTRACT_IDS=$(python3 - <<'EOF'
+          import json, sys, os
+          with open(os.environ["MANIFEST"]) as f:
+              d = json.load(f)
+          ids = [v for k, v in d.items() if not k.startswith("_") and v]
+          print("\n".join(ids))
+          EOF
+          )
 
           if [ -z "$CONTRACT_IDS" ]; then
             echo "No contract IDs found in manifest — nothing to extend."

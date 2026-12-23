@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Script to extend Soroban contract instance and WASM code TTLs on Stellar Mainnet.
-# The instance and the code are separate ledger entries with separate TTLs:
-# `stellar contract extend --id` only bumps the instance, so the code entry of
-# each distinct on-chain WASM hash is extended as well (`--wasm-hash`).
-# Designed to run as a periodic GitHub Actions cron job (every 90 days)
+# Script to extend Soroban contract instance storage TTLs on Stellar Mainnet.
+# Run weekly by the `Extend Contract TTLs` GitHub Actions workflow
+# (.github/workflows/extend-ttls.yml); defaults live in scripts/ttl-defaults.sh
+# and are shared with that workflow.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+# shellcheck source=scripts/ttl-defaults.sh
+source "${SCRIPT_DIR}/ttl-defaults.sh"
 
 NETWORK="${NETWORK:-mainnet}"
 IDENTITY="${STELLAR_IDENTITY:-default}"
 CLI_BIN="${CLI_BIN:-stellar}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
-LEDGERS_TO_EXTEND="${LEDGERS_TO_EXTEND:-535680}"  # ~1 year at 5s per ledger
-CRITICAL_THRESHOLD="${CRITICAL_THRESHOLD:-86400}"  # Alert if TTL < 1 day remaining
+# ~120 days at 5s per ledger (DEFAULT_TTL_EXTEND_DAYS x LEDGERS_PER_DAY)
+LEDGERS_TO_EXTEND="${LEDGERS_TO_EXTEND:-$DEFAULT_LEDGERS_TO_EXTEND}"
+# Alert if TTL < ~5 days remaining (DEFAULT_CRITICAL_THRESHOLD_DAYS x LEDGERS_PER_DAY)
+CRITICAL_THRESHOLD="${CRITICAL_THRESHOLD:-$DEFAULT_CRITICAL_THRESHOLD}"
 DRY_RUN="${DRY_RUN:-false}"
 MANIFEST="${MANIFEST:-}"
 LIST_IDS_ONLY=false
@@ -29,10 +33,10 @@ Extend instance and WASM code TTLs for all deployed contracts on Stellar Mainnet
 Options:
   --network <name>              Stellar network name (default: mainnet)
   --identity <name>             Stellar CLI source identity (default: STELLAR_IDENTITY or default)
-  --ledgers-to-extend <count>   Ledgers to extend TTL (default: 535680, ~1 year)
-  --critical-threshold <ledgers> Alert threshold (default: 86400, ~1 day)
-  --manifest <path>             Manifest to read (default: deployments/<network>.json)
-  --list-ids                    Print the contract IDs from the manifest, one per line, then exit
+  --ledgers-to-extend <count>   Ledgers to extend TTL (default: ${DEFAULT_LEDGERS_TO_EXTEND}, ~${DEFAULT_TTL_EXTEND_DAYS} days)
+  --critical-threshold <ledgers> Alert threshold (default: ${DEFAULT_CRITICAL_THRESHOLD}, ~${DEFAULT_CRITICAL_THRESHOLD_DAYS} days)
+
+Durations assume ~5s per ledger (${LEDGERS_PER_DAY} ledgers per day).
   --dry-run                     Show what would be extended without executing
   --cli-bin <binary>            Stellar CLI binary (default: stellar)
   -h, --help                    Show this help text

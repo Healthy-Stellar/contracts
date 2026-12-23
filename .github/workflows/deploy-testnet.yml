@@ -12,8 +12,14 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  SOROBAN_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
-  SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org"
+  # Pinned stellar-cli release (renamed from soroban-cli); keep in step with wasm-size-check.yml
+  STELLAR_CLI_VERSION: 22.0.1
+
+# Explicit `shell: bash` runs steps with `-eo pipefail`, so a failing command
+# in a pipeline fails the step instead of reporting the last command's status.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   detect-changes:
@@ -85,105 +91,59 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-git-
 
-      - name: Install soroban-cli
+      - name: Install stellar-cli
         run: |
-          cargo install --locked soroban-cli
+          curl -sSfL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C /usr/local/bin
+          VERSION_OUTPUT="$(stellar --version)"
+          echo "$VERSION_OUTPUT"
+          if [[ "$VERSION_OUTPUT" != *"$STELLAR_CLI_VERSION"* ]]; then
+            echo "::error::Installed stellar-cli does not report the pinned version ${STELLAR_CLI_VERSION}."
+            exit 1
+          fi
 
-      # `--secret-key` is a boolean "prompt for the key" flag, not a value
-      # option. The CLI reads the key from SOROBAN_SECRET_KEY instead, which
-      # also keeps it out of the process's command line.
-      - name: Configure Soroban identity
+      - name: Configure Stellar identity
         env:
           STELLAR_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
+          # `stellar keys add --secret-key` is a flag; the CLI reads the key itself from the environment.
           SOROBAN_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
         run: |
           if [ -z "$STELLAR_SECRET_KEY" ]; then
             echo "Error: STELLAR_SECRET_KEY secret not configured"
             exit 1
           fi
-          soroban keys add deployer
+          stellar keys add deployer --secret-key
 
-      - name: Show deployer address
-        run: |
-          echo "Deployer address: $(soroban keys address deployer)"
-
+      # scripts/deploy_all.sh builds each contract, passes its constructor
+      # arguments from deployments/testnet.constructor-args.json (registry
+      # addresses resolved from deployments/testnet.json), checks every
+      # contract's arguments before submitting anything, records only valid
+      # contract IDs, and exits non-zero if any contract fails. The summary is
+      # written before it exits, so the steps below still publish it.
       - name: Build and deploy contracts
         id: deploy
         env:
           CONTRACTS: ${{ needs.detect-changes.outputs.contracts }}
         run: |
-          IFS=',' read -ra CONTRACT_ARRAY <<< "$CONTRACTS"
-          
-          DEPLOYMENT_SUMMARY="## Testnet Deployment Summary\n\n"
-          DEPLOYMENT_SUMMARY+="**Deployed at:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')\n"
-          DEPLOYMENT_SUMMARY+="**Commit:** ${{ github.sha }}\n\n"
-          DEPLOYMENT_SUMMARY+="| Contract | Status | Contract ID |\n"
-          DEPLOYMENT_SUMMARY+="|----------|--------|-------------|\n"
-          
-          for contract in "${CONTRACT_ARRAY[@]}"; do
-            contract=$(echo "$contract" | xargs) # trim whitespace
-            
-            if [ ! -d "contracts/$contract" ]; then
-              echo "Warning: Contract directory contracts/$contract not found, skipping..."
-              DEPLOYMENT_SUMMARY+="| $contract | ⚠️ Not Found | - |\n"
-              continue
-            fi
-            
-            echo "Building $contract..."
-            cargo build --release --target wasm32v1-none --package "$contract" || {
-              echo "Build failed for $contract"
-              DEPLOYMENT_SUMMARY+="| $contract | ❌ Build Failed | - |\n"
-              continue
-            }
-            
-            WASM_FILE="target/wasm32v1-none/release/${contract//-/_}.wasm"
-            
-            if [ ! -f "$WASM_FILE" ]; then
-              echo "WASM file not found: $WASM_FILE"
-              DEPLOYMENT_SUMMARY+="| $contract | ❌ WASM Not Found | - |\n"
-              continue
-            fi
-            
-            echo "Optimizing $contract..."
-            soroban contract optimize --wasm "$WASM_FILE" || {
-              echo "Optimization failed for $contract, using unoptimized binary"
-            }
-            
-            echo "Deploying $contract to testnet..."
-            CONTRACT_ID=$(soroban contract deploy \
-              --wasm "$WASM_FILE" \
-              --source deployer \
-              --network testnet 2>&1 | tail -n1)
-            
-            if [ $? -eq 0 ] && [ -n "$CONTRACT_ID" ]; then
-              echo "Successfully deployed $contract: $CONTRACT_ID"
-              DEPLOYMENT_SUMMARY+="| $contract | ✅ Success | \`$CONTRACT_ID\` |\n"
-              
-              # Save contract ID to file
-              mkdir -p deployments
-              echo "$CONTRACT_ID" > "deployments/${contract}_testnet.txt"
-            else
-              echo "Deployment failed for $contract"
-              DEPLOYMENT_SUMMARY+="| $contract | ❌ Deploy Failed | - |\n"
-            fi
-          done
-          
-          echo -e "$DEPLOYMENT_SUMMARY" > deployment_summary.md
-          echo "summary<<EOF" >> $GITHUB_OUTPUT
-          cat deployment_summary.md >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          ./scripts/deploy_all.sh \
+            --network testnet \
+            --identity deployer \
+            --contracts "$CONTRACTS" \
+            --summary-file deployment_summary.md
 
       - name: Upload deployment artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: deployment-info
           path: |
             deployments/
             deployment_summary.md
+          if-no-files-found: ignore
           retention-days: 90
 
       - name: Comment on PR
-        if: github.event_name == 'pull_request'
+        if: always() && github.event_name == 'pull_request' && hashFiles('deployment_summary.md') != ''
         uses: actions/github-script@v7
         with:
           script: |
@@ -198,5 +158,6 @@ jobs:
             });
 
       - name: Create deployment summary
+        if: always() && hashFiles('deployment_summary.md') != ''
         run: |
           cat deployment_summary.md >> $GITHUB_STEP_SUMMARY
