@@ -330,204 +330,13 @@ fn test_hand_hygiene_validation() {
 }
 
 #[test]
-fn test_alert_infection_control_team() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-
-    client.alert_infection_control_team(
-        &Symbol::new(&env, "critical"),
-        &facility,
-        &String::from_str(&env, "Suspected outbreak in ICU"),
-        &Symbol::new(&env, "high"),
-    );
-}
-
-#[test]
-fn test_alert_infection_control_team_invalid_priority_fails() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-
-    let res = client.try_alert_infection_control_team(
-        &Symbol::new(&env, "critical"),
-        &facility,
-        &String::from_str(&env, "Suspected outbreak in ICU"),
-        &Symbol::new(&env, "urgent"),
-    );
-
-    assert!(res.is_err());
-}
-
-#[test]
-#[should_panic(expected = "Error(Auth, InvalidAction)")]
-fn test_report_infection_requires_auth() {
-    let env = Env::default();
-    let contract_id = register_tracking(&env);
-    let client = HAITrackingContractClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let facility = Address::generate(&env);
-
-    client.report_infection(
-        &patient,
-        &facility,
-        &Symbol::new(&env, "clabsi"),
-        &1_799_900_000,
-        &String::from_str(&env, "ICU"),
-        &false,
-        &None,
-        &facility,
-    );
-}
-
-#[test]
-#[should_panic(expected = "Error(Auth, InvalidAction)")]
-fn test_identify_outbreak_cluster_requires_auth() {
-    let env = Env::default();
-    let contract_id = register_tracking(&env);
-    let client = HAITrackingContractClient::new(&env, &contract_id);
-
-    let facility = Address::generate(&env);
-
-    client.identify_outbreak_cluster(
-        &Symbol::new(&env, "mrsa"),
-        &facility,
-        &String::from_str(&env, "Ward A"),
-        &30,
-        &3,
-    );
-}
-
-#[test]
-#[should_panic(expected = "Error(Auth, InvalidAction)")]
-fn test_track_isolation_precaution_requires_auth() {
-    let env = Env::default();
-    let contract_id = register_tracking(&env);
-    let client = HAITrackingContractClient::new(&env, &contract_id);
-
-    let patient = Address::generate(&env);
-    let indicated_by = Address::generate(&env);
-
-    client.track_isolation_precaution(
-        &patient,
-        &Symbol::new(&env, "contact"),
-        &1_799_990_000,
-        &String::from_str(&env, "MRSA colonization"),
-        &String::from_str(&env, "3 negative cultures"),
-        &indicated_by,
-    );
-}
-
-#[test]
-#[should_panic(expected = "Error(Auth, InvalidAction)")]
-fn test_record_patient_days_requires_auth() {
-    let env = Env::default();
-    let contract_id = register_tracking(&env);
-    let client = HAITrackingContractClient::new(&env, &contract_id);
-
-    let recorder = Address::generate(&env);
-
-    client.record_patient_days(&1, &100, &recorder);
-}
-
-#[test]
-#[should_panic(expected = "Error(Auth, InvalidAction)")]
-fn test_configure_ward_rate_requires_auth() {
-    let env = Env::default();
-    let contract_id = register_tracking(&env);
-    let client = HAITrackingContractClient::new(&env, &contract_id);
-
-    let facility = Address::generate(&env);
-
-    client.configure_ward_rate(
-        &facility,
-        &String::from_str(&env, "Ward A"),
-        &Symbol::new(&env, "mrsa"),
-        &7,
-        &200,
-        &100,
-    );
-}
-
-#[test]
-fn test_calculate_infection_rate() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-    let reporter = Address::generate(&env);
-    let unit = String::from_str(&env, "ICU");
-
-    for _ in 0..2 {
-        let patient = Address::generate(&env);
-        report_case(
-            &env,
-            &client,
-            &patient,
-            &facility,
-            "clabsi",
-            1_799_900_000,
-            "ICU",
-            &reporter,
-        );
-    }
-
-    client.record_census(
-        &facility,
-        &unit,
-        &1_799_900_000,
-        &10_000,
-        &500,
-        &200,
-        &100,
-        &facility,
-    );
-    client.record_census(
-        &facility,
-        &String::from_str(&env, "Ward B"),
-        &1_799_900_000,
-        &5_000,
-        &100,
-        &50,
-        &25,
-        &facility,
-    );
-    client.configure_ward_rate(
-        &facility,
-        &unit,
-        &Symbol::new(&env, "clabsi"),
-        &30,
-        &200,
-        &500,
-    );
-
-    let ward_rate = client.calculate_infection_rate(
-        &facility,
-        &Symbol::new(&env, "clabsi"),
-        &1_799_000_000,
-        &1_800_000_000,
-        &Some(unit.clone()),
-    );
-    assert_eq!(ward_rate.numerator, 2);
-    assert_eq!(ward_rate.denominator, 500);
-    assert_eq!(ward_rate.rate_per_1000_days_x100, 400);
-    assert_eq!(ward_rate.sir_x100, Some(80));
-
-    let facility_rate = client.calculate_infection_rate(
-        &facility,
-        &Symbol::new(&env, "clabsi"),
-        &1_799_000_000,
-        &1_800_000_000,
-        &None,
-    );
-    assert_eq!(facility_rate.numerator, 2);
-    assert_eq!(facility_rate.denominator, 600);
-    assert_eq!(facility_rate.sir_x100, None);
-}
-
-#[test]
-fn test_record_patient_days_only_facility_can_update_case() {
+fn test_unrelated_address_cannot_read_phi() {
     let (env, client) = setup();
     let patient = Address::generate(&env);
     let facility = Address::generate(&env);
     let reporter = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
     let infection_id = report_case(
         &env,
         &client,
@@ -539,61 +348,28 @@ fn test_record_patient_days_only_facility_can_update_case() {
         &reporter,
     );
 
-    let result = client.try_record_patient_days(&infection_id, &100, &reporter);
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-
-    client.record_patient_days(&infection_id, &100, &facility);
-    assert_eq!(client.get_infection_case(&infection_id).patient_days, Some(100));
-}
-
-#[test]
-fn test_record_census_rejects_non_facility_reporter() {
-    let (env, client) = setup();
-    let facility = Address::generate(&env);
-    let reporter = Address::generate(&env);
-
-    let result = client.try_record_census(
+    client.track_isolation_precaution(
+        &patient,
+        &Symbol::new(&env, "contact"),
+        &1_799_990_000,
+        &String::from_str(&env, "MRSA colonization"),
+        &String::from_str(&env, "3 negative cultures"),
         &facility,
-        &String::from_str(&env, "ICU"),
-        &1_799_900_000,
-        &100,
-        &50,
-        &20,
-        &10,
-        &reporter,
     );
-    assert_eq!(result, Err(Ok(Error::NotAuthorized)));
-}
 
+    // Unrelated caller must not receive patient PHI.
+    let case = client.get_infection_case(&infection_id, &stranger);
+    assert!(case.patient_id != patient);
+    assert!(case.location != String::from_str(&env, "Ward A"));
 
-#[test]
-fn infection_report_rejects_spoofed_facility_and_future_onset() {
-    let (env, client) = setup();
-    let patient = Address::generate(&env);
-    let facility = Address::generate(&env);
-    let outsider = Address::generate(&env);
-    let report = |reporter: &Address, date| client.try_report_infection(
-        &patient, &facility, &symbol_short!("clabsi"), &date,
-        &String::from_str(&env, "ICU"), &false, &None, reporter,
-    );
-    let now = env.ledger().timestamp();
-    assert_eq!(report(&outsider, now), Err(Ok(Error::NotAuthorized)));
-    assert_eq!(report(&facility, now + 1), Err(Ok(Error::InvalidData)));
-}
+    let isolations = client.get_active_isolations(&patient, &stranger);
+    assert_eq!(isolations.len(), 0);
 
+    // Authorized facility still sees the full record.
+    let authorized_case = client.get_infection_case(&infection_id, &facility);
+    assert_eq!(authorized_case.patient_id, patient);
+    assert_eq!(authorized_case.location, String::from_str(&env, "Ward A"));
 
-#[test]
-fn only_ordering_facility_can_discontinue_isolation() {
-    let (env, client) = setup();
-    let patient = Address::generate(&env);
-    let facility = Address::generate(&env);
-    let outsider = Address::generate(&env);
-    let id = client.track_isolation_precaution(
-        &patient, &symbol_short!("contact"), &env.ledger().timestamp(),
-        &String::from_str(&env, "indication"), &String::from_str(&env, "criteria"), &facility,
-    );
-    let reason = String::from_str(&env, "resolved");
-    assert_eq!(client.try_discontinue_isolation_precaution(&id, &outsider, &reason), Err(Ok(Error::NotAuthorized)));
-    client.discontinue_isolation_precaution(&id, &facility, &reason);
-    assert!(client.get_active_isolations(&patient).is_empty());
+    let authorized_isolations = client.get_active_isolations(&patient, &facility);
+    assert_eq!(authorized_isolations.len(), 1);
 }

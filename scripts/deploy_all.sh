@@ -18,6 +18,12 @@ TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32-unknown-unknown/release}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
 GIT_SHA="$(cd "$REPO_ROOT" && git rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
 DEPLOYMENT_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+CLI_VERSION=""
+
+# Set by deploy_contract (it runs in the current shell, not a subshell).
+DEPLOYED_ID=""
+DEPLOYED_WASM=""
+DEPLOYED_OPTIMIZED=false
 
 usage() {
     cat <<EOF
@@ -328,23 +334,34 @@ write_manifest() {
     mv -f "$tmp" "$manifest"
 }
 
+# Produce an up-to-date <name>.optimized.wasm next to <name>.wasm.
+# Returns 0 when the optimized file exists and is not older than the source
+# WASM, 1 otherwise. An optimized file older than the source is never reused:
+# it is regenerated, or removed if optimization fails, so a rebuild can never
+# ship a previously optimized binary.
 optimize_wasm() {
     local wasm_path="$1"
     local optimized_path="${wasm_path%.wasm}.optimized.wasm"
 
-    if [[ "$SKIP_OPTIMIZE" == true ]]; then
+    if [[ -f "$optimized_path" && ! "$wasm_path" -nt "$optimized_path" ]]; then
+        log "optimized WASM is up to date: $(basename "$optimized_path")"
         return 0
     fi
 
-    if [[ ! -f "$optimized_path" ]]; then
-        log "optimizing WASM: $(basename "$wasm_path")"
-        "$CLI_BIN" contract optimize --wasm "$wasm_path" --wasm-out "$optimized_path" || {
-            log "warning: optimization failed, using unoptimized WASM"
-            return 0
-        }
+    log "optimizing WASM: $(basename "$wasm_path")"
+    rm -f "$optimized_path"
+    if ! "$CLI_BIN" contract optimize --wasm "$wasm_path" --wasm-out "$optimized_path" >&2; then
+        rm -f "$optimized_path"
+        log "warning: optimization failed, using unoptimized WASM"
+        return 1
     fi
+
+    [[ -f "$optimized_path" ]]
 }
 
+# Deploy one contract. Sets DEPLOYED_ID, DEPLOYED_WASM (the file that was
+# uploaded) and DEPLOYED_OPTIMIZED. Call it directly, not in $(...), so those
+# variables reach the caller.
 deploy_contract() {
     local contract="$1"
     local wasm_path
@@ -352,15 +369,16 @@ deploy_contract() {
 
     [[ -f "$wasm_path" ]] || die "missing WASM for ${contract}: ${wasm_path}"
 
-    # Optimize WASM if not skipped
-    optimize_wasm "$wasm_path"
-
-    # Use optimized version if it exists
+    # Deploy the optimized WASM only when it was (re)built from the current
+    # source; with --skip-optimize always deploy the unoptimized WASM.
     local deploy_wasm="$wasm_path"
-    local optimized_path="${wasm_path%.wasm}.optimized.wasm"
-    [[ -f "$optimized_path" ]] && deploy_wasm="$optimized_path"
+    if [[ "$SKIP_OPTIMIZE" == false ]] && optimize_wasm "$wasm_path"; then
+        deploy_wasm="${wasm_path%.wasm}.optimized.wasm"
+        DEPLOYED_OPTIMIZED=true
+    fi
+    DEPLOYED_WASM="$deploy_wasm"
 
-    log "deploying ${contract}"
+    log "deploying ${contract} from $(basename "$deploy_wasm")"
 
     # Contracts migrated to `__constructor` bind their configuration atomically
     # as part of contract creation (they no longer expose `initialize`). Pass
@@ -385,11 +403,11 @@ deploy_contract() {
         ctor_args=(${contract_ctor_args})
     fi
 
-    "$CLI_BIN" contract deploy \
+    DEPLOYED_ID="$("$CLI_BIN" contract deploy \
         --network "$NETWORK" \
         --source "$IDENTITY" \
         --wasm "$deploy_wasm" \
-        ${ctor_args:+-- "${ctor_args[@]}"}
+        ${ctor_args:+-- "${ctor_args[@]}"})"
 }
 
 cd "$REPO_ROOT"

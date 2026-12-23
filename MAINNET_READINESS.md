@@ -14,6 +14,7 @@ Complete every item before running the first mainnet deployment.
 
 ### Code quality
 
+- [ ] **BLOCKER (#998, #821):** `zk-eligibility` has no real verifier. `run_verification` is a forgeable SHA-256 tag check computed from public data (`vk`, public inputs), so anyone can forge eligibility. `verify_eligibility` and `verify_eligibility_batch` return `Error::VerifierUnavailable` while `VERIFIER_AVAILABLE` is `false`. Before enabling it: integrate a Groth16 verifier using `env.crypto().bls12_381()`, store a structured VK, bind proofs to the subject (#1085), derive the nullifier from a circuit output, and add a negative forgery test.
 - [ ] `cargo test --workspace` passes with zero failures
 - [ ] `cargo clippy --workspace -- -D warnings` produces no warnings
 - [ ] `cargo fmt --all --check` passes

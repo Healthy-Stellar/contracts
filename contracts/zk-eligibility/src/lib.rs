@@ -94,6 +94,10 @@ const SUBJECT_DOMAIN: &[u8] = b"zk-elig-subject";
 const CONTRACT_DOMAIN: &[u8] = b"zk-elig-contract";
 /// Domain tag mixed into the network binding hash.
 const NETWORK_DOMAIN: &[u8] = b"zk-elig-network";
+/// Whether eligibility verification is enabled. Must stay `false` until
+/// `run_verification` is backed by a real pairing verifier (#998, #821):
+/// the current SHA-256 tag check is forgeable from public data.
+const VERIFIER_AVAILABLE: bool = false;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -129,6 +133,10 @@ pub enum Error {
     ContextMismatch      = 19,
     /// The proof's circuit-level nullifier public input is missing or invalid.
     InvalidNullifier     = 20,
+    /// Returned by `verify_eligibility` and `verify_eligibility_batch` while
+    /// `VERIFIER_AVAILABLE` is `false`. Eligibility is refused rather than
+    /// granted on the forgeable stub (#998).
+    VerifierUnavailable  = 21,
 }
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
@@ -396,6 +404,9 @@ impl ZkEligibility {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
+        if !VERIFIER_AVAILABLE {
+            return Err(Error::VerifierUnavailable);
+        }
         subject.require_auth();
 
         // ── Bound checks ──────────────────────────────────────────────────────
@@ -513,6 +524,9 @@ impl ZkEligibility {
     ) -> Result<Vec<bool>, Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
+        if !VERIFIER_AVAILABLE {
+            return Err(Error::VerifierUnavailable);
+        }
 
         let len = subjects.len();
         if len > MAX_BATCH_SIZE || bundles.len() > MAX_BATCH_SIZE || len != bundles.len() {
