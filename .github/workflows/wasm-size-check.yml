@@ -76,7 +76,7 @@ jobs:
 
       - name: Build WASM binaries
         run: |
-          cargo build --release --target "$WASM_TARGET" --workspace
+          cargo build --locked --release --target "$WASM_TARGET" --workspace
 
       - name: Optimize WASM binaries
         run: |

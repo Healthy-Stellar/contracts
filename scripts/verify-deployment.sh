@@ -146,7 +146,7 @@ log "network: $NETWORK"
 log "target directory: $TARGET_DIR"
 if [[ "$SKIP_BUILD" == false ]]; then
     log "rebuilding workspace for ${BUILD_TARGET}..."
-    cargo build --target "$BUILD_TARGET" --release --workspace >/dev/null 2>&1
+    cargo build --locked --target "$BUILD_TARGET" --release --workspace >/dev/null 2>&1
 fi
 
 log "verifying contract hashes..."

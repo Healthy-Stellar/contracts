@@ -642,7 +642,7 @@ fi
 for contract in "${SELECTED[@]}"; do
     if [[ "$DRY_RUN" == false && "$SKIP_BUILD" == false ]]; then
         log "building ${contract}"
-        if ! cargo build --target wasm32-unknown-unknown --release --package "$contract"; then
+        if ! cargo build --locked --target wasm32-unknown-unknown --release --package "$contract"; then
             log "error: build failed for ${contract}"
             record_failure "$contract" "❌ Build Failed"
             continue
