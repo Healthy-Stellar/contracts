@@ -18,7 +18,7 @@ Example checklist commands:
 cargo test --workspace --package upgrade-governance
 
 # Build the new WASM for review
-soroban contract build --wasm-path target/wasm32-unknown-unknown/release/upgrade_wasm.wasm
+soroban contract build --wasm-path target/wasm32v1-none/release/upgrade_wasm.wasm
 ```
 
 ## 2. Governance proposal submission
@@ -32,7 +32,7 @@ Upgrades should be submitted through the configured multi-sig governance process
 Example proposal submission:
 
 ```bash
-NEW_WASM_HASH=$(soroban contract hash target/wasm32-unknown-unknown/release/patient_registry.wasm)
+NEW_WASM_HASH=$(soroban contract hash target/wasm32v1-none/release/patient_registry.wasm)
 PROPOSAL_ID=upgrade-patient-registry-$(date +%s)
 
 soroban contract invoke \
@@ -153,7 +153,7 @@ Dry run example:
 ```bash
 # Deploy the upgrade contract on testnet
 soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/patient_registry.wasm \
+  --wasm target/wasm32v1-none/release/patient_registry.wasm \
   --source admin \
   --network testnet
 

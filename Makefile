@@ -11,25 +11,25 @@ build:
 
 # Build for WASM target
 build-wasm:
-	cargo build --release --target wasm32-unknown-unknown --workspace
+	cargo build --release --target wasm32v1-none --workspace
 
 # Optimize all WASM binaries
 optimize: build-wasm
 	@echo "Optimizing WASM binaries..."
-	@mkdir -p target/wasm32-unknown-unknown/release/optimized
-	@for wasm in target/wasm32-unknown-unknown/release/*.wasm; do \
+	@mkdir -p target/wasm32v1-none/release/optimized
+	@for wasm in target/wasm32v1-none/release/*.wasm; do \
 		if [ -f "$$wasm" ] && [[ "$$wasm" != *"_optimized.wasm" ]]; then \
 			filename=$$(basename "$$wasm"); \
 			echo "Optimizing $$filename..."; \
 			if command -v wasm-opt >/dev/null 2>&1; then \
-				wasm-opt -O4 -o "target/wasm32-unknown-unknown/release/optimized/$$filename" "$$wasm" || \
-				soroban contract optimize --wasm "$$wasm" --wasm-out "target/wasm32-unknown-unknown/release/optimized/$$filename"; \
+				wasm-opt -O4 -o "target/wasm32v1-none/release/optimized/$$filename" "$$wasm" || \
+				soroban contract optimize --wasm "$$wasm" --wasm-out "target/wasm32v1-none/release/optimized/$$filename"; \
 			else \
-				soroban contract optimize --wasm "$$wasm" --wasm-out "target/wasm32-unknown-unknown/release/optimized/$$filename"; \
+				soroban contract optimize --wasm "$$wasm" --wasm-out "target/wasm32v1-none/release/optimized/$$filename"; \
 			fi; \
 		fi; \
 	done
-	@echo "Optimization complete. Optimized binaries in target/wasm32-unknown-unknown/release/optimized/"
+	@echo "Optimization complete. Optimized binaries in target/wasm32v1-none/release/optimized/"
 
 # Measure WASM binary sizes
 measure-sizes: build-wasm
@@ -48,11 +48,11 @@ profile-wasm: build-wasm
 # Strip debug symbols from WASM binaries
 strip-wasm: build-wasm
 	@echo "Stripping debug symbols..."
-	@for wasm in target/wasm32-unknown-unknown/release/*.wasm; do \
+	@for wasm in target/wasm32v1-none/release/*.wasm; do \
 		if [ -f "$$wasm" ] && [[ "$$wasm" != *"_stripped.wasm" ]]; then \
 			filename=$$(basename "$$wasm"); \
 			echo "Stripping $$filename..."; \
-			wasm-strip "$$wasm" -o "target/wasm32-unknown-unknown/release/$${filename%.wasm}_stripped.wasm" 2>/dev/null || \
+			wasm-strip "$$wasm" -o "target/wasm32v1-none/release/$${filename%.wasm}_stripped.wasm" 2>/dev/null || \
 			echo "wasm-strip not available, skipping $$filename"; \
 		fi; \
 	done

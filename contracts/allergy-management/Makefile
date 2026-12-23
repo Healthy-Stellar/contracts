@@ -26,7 +26,7 @@ help:
 # Build the contract
 build:
 	@echo "Building allergy-management contract..."
-	cargo build --release --target wasm32-unknown-unknown
+	cargo build --release --target wasm32v1-none
 	@echo "Build complete!"
 
 # Run tests
@@ -83,8 +83,8 @@ optimize: build
 	@echo "Optimizing WASM binary..."
 	@command -v soroban >/dev/null 2>&1 || { echo "Error: soroban CLI not found. Please install it first."; exit 1; }
 	soroban contract optimize \
-		--wasm ../../target/wasm32-unknown-unknown/release/allergy_management.wasm
-	@ls -lh ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm
+		--wasm ../../target/wasm32v1-none/release/allergy_management.wasm
+	@ls -lh ../../target/wasm32v1-none/release/allergy_management.optimized.wasm
 	@echo "Optimization complete!"
 
 # Deploy to local network
@@ -92,7 +92,7 @@ deploy-local: optimize
 	@echo "Deploying to local network..."
 	@soroban network start local 2>/dev/null || echo "Local network already running"
 	@CONTRACT_ID=$$(soroban contract deploy \
-		--wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+		--wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
 		--source test \
 		--network local); \
 	echo "Contract deployed: $$CONTRACT_ID"; \
@@ -113,7 +113,7 @@ deploy-testnet: optimize
 		exit 1; \
 	fi
 	@CONTRACT_ID=$$(soroban contract deploy \
-		--wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+		--wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
 		--source admin \
 		--network testnet); \
 	echo "Contract deployed: $$CONTRACT_ID"; \
@@ -138,7 +138,7 @@ deploy-mainnet: optimize
 		exit 1; \
 	fi
 	@CONTRACT_ID=$$(soroban contract deploy \
-		--wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+		--wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
 		--source admin \
 		--network mainnet); \
 	echo "Contract deployed: $$CONTRACT_ID"; \

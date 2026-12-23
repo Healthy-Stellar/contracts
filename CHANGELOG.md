@@ -7,28 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### care-plan — encrypted clinical content after creation (#1239)
+### shared — `emit_redacted` matches `EVENTS.md`
 
 #### Changed
-- **BREAKING:** Schema version bumped to `2` (`SCHEMA_VERSION`, exposed via `get_schema_version`).
-  Clinical free text is no longer stored as plaintext `String`s in ledger state; it is stored as
-  `EncryptedEnvelopeRef` and validated with `validate_encrypted_ref`. Malformed refs are rejected
-  with `InvalidEncryptedRef`.
-  - `CareGoal`: `description`, `target_value`, `outcome_notes` → `EncryptedEnvelopeRef` (`Option` where optional).
-  - `ProgressEntry`: `current_value`, `progress_note` → `EncryptedEnvelopeRef`.
-  - `Intervention`: `description`, `frequency` → `EncryptedEnvelopeRef`.
-  - `Barrier`: `description`, `resolution` → `EncryptedEnvelopeRef` (`resolution` optional).
-  - `CareReview`: `plan_modifications` → `Vec<EncryptedEnvelopeRef>`.
-  - `CareTeamMember`: `responsibilities` → `Vec<EncryptedEnvelopeRef>`.
-- Affected entry points: `add_care_goal`, `add_intervention`, `record_goal_progress`,
-  `mark_goal_achieved`, `add_barrier`, `resolve_barrier`, `conduct_care_plan_review`,
-  `assign_care_team_member`.
-- Coded fields (`intervention_type`, `barrier_type`, `priority`, `plan_type`, `role`) remain in the clear.
-
-#### Migration
-- v1 plan state holding plaintext strings cannot be read by v2 types. Re-encrypt and re-create
-  affected goals, interventions, barriers and team assignments under v2 before cutover, or
-  deploy a fresh contract instance. No in-place migration entry point is provided.
+- **BREAKING:** `shared::events::emit_redacted` now takes
+  `(env, topic, record_id, content_hash, actor_role, pseudonym)` with typed
+  parameters, so an address or free-form payload can no longer be published
+  through it, and it rejects the condition-revealing topics in
+  `FORBIDDEN_TOPICS`.
+- Removed `emit_redacted_short`, which ignored its `domain`/`action`
+  arguments and published every event as `("evt", "redacted")`.
+- `patient_pseudonym` hashes the XDR of the salt and address instead of
+  converting a `Vec<Val>` to `Bytes`.
 
 ### workspace — `initialize` replaced by `__constructor` (#949)
 
@@ -105,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 - **BREAKING:** Free-text clinical content is no longer accepted or emitted in plaintext. `create_referral` takes `requested_services_hash`, `decline_referral` takes `decline_reason_hash`, `update_referral_status` takes `status_note_hash`, `complete_referral` takes `recommendations_hash`, and `request_care_summary` takes `information_needed_hash` (all `BytesN<32>`), matching the existing `reason_hash` (#1212).
-- **BREAKING:** Referral events are emitted through `shared::events::emit_redacted*` with a per-contract patient pseudonym; event payloads contain only hashes and ids (#1212).
+- **BREAKING:** Referral events are emitted through `shared::events::emit_redacted`; event topics are `(event, EVENT_VERSION, referral_id)` and data is `(content_hash, "provider", None)`. The patient address is no longer published (#1212).
 - `complete_referral` now validates the transition with `is_valid_status_transition`, so an already-`Completed` referral cannot be completed again and `completed_at` is no longer overwritten (#1211).
 - `complete_referral`, `update_referral_status`, `share_care_summary` and `request_care_summary` extend the instance TTL via `ttl_config::extend_instance_ttl` (#1211).
 

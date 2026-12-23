@@ -8,7 +8,7 @@ echo "WASM Binary Profiling"
 echo "==================================="
 echo ""
 
-WASM_DIR="target/wasm32-unknown-unknown/release"
+WASM_DIR="target/wasm32v1-none/release"
 PROFILE_DIR="wasm-profiles"
 
 mkdir -p "$PROFILE_DIR"

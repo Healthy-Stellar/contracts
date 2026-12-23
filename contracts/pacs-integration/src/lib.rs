@@ -420,6 +420,9 @@ impl PacsContract {
             return Err(Error::InvalidInput);
         }
 
+        let logs = load_view_logs(&env, study_id);
+        let previous_entry_hash = logs.last().map(|entry| entry.entry_hash);
+
         if let Some(previous_ts) = load_viewer_last_view_timestamp(&env, study_id, &viewer_id) {
             if view_timestamp <= previous_ts {
                 return Err(Error::NonMonotonicViewTimestamp);
@@ -447,7 +450,7 @@ impl PacsContract {
             entry_hash,
         };
 
-        append_view_log(&env, study_id, &record);
+        save_view_logs(&env, study_id, &logs, &record);
 
         env.events()
             .publish((symbol_short!("view"), study_id), viewer_id);
@@ -487,4 +490,5 @@ impl PacsContract {
 
         Ok(())
     }
+    String::from_bytes(env, &buf)
 }

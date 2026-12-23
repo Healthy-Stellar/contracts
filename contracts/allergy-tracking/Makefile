@@ -2,7 +2,7 @@
 
 # Build the contract
 build:
-	cargo build --target wasm32-unknown-unknown --release
+	cargo build --target wasm32v1-none --release
 
 # Run tests
 test:
@@ -19,7 +19,7 @@ clean:
 # Optimize WASM binary
 optimize: build
 	soroban contract optimize \
-		--wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.wasm
+		--wasm ../../target/wasm32v1-none/release/allergy_tracking.wasm
 
 # Format code
 fmt:
@@ -36,7 +36,7 @@ check:
 # Deploy to testnet (requires DEPLOYER_SECRET environment variable)
 deploy-testnet: optimize
 	soroban contract deploy \
-		--wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.optimized.wasm \
+		--wasm ../../target/wasm32v1-none/release/allergy_tracking.optimized.wasm \
 		--source deployer \
 		--network testnet
 

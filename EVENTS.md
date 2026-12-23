@@ -19,18 +19,56 @@ Concretely:
 
 ### Shared helper: `shared::events::emit_redacted(...)`
 
-Affected contracts emit through the shared helper instead of calling `env.events().publish(...)` directly. The helper enforces the rule above: it accepts only record ids, content hashes, actor roles and (optionally) a per-contract salted pseudonym — it does not accept a raw patient address together with a clinical value.
+Contracts that publish clinical events should emit through the shared helper instead of calling `env.events().publish(...)` directly. Its signature is:
 
 ```rust
-// shared::events::emit_redacted(env, topic, record_id, content_hash, actor_role, pseudonym)
-// - topic:        Symbol discriminator (must not be a diagnosis)
-// - record_id:    u64 record identifier
-// - content_hash: BytesN<32> commitment to the clinical content
-// - actor_role:   Symbol role (e.g. "provider", "patient", "system")
-// - pseudonym:    Option<BytesN<32>> per-contract salted patient correlator
+pub fn emit_redacted(
+    env: &Env,
+    topic: Symbol,                   // event discriminator (must not be a diagnosis)
+    record_id: u64,                  // record identifier
+    content_hash: BytesN<32>,        // commitment to the clinical content
+    actor_role: Symbol,              // role, e.g. "provider", "patient", "system"
+    pseudonym: Option<BytesN<32>>,   // optional per-contract salted patient correlator
+)
 ```
 
-Each affected contract has a test asserting that **no emitted event includes `patient_id` together with a clinical value**.
+It publishes exactly:
+
+| Location | Value | Type |
+|----------|-------|------|
+| Topic[0] | `topic` | `Symbol` |
+| Topic[1] | `EVENT_VERSION` | `u32` |
+| Topic[2] | `record_id` | `u64` |
+| Data | `(content_hash, actor_role, pseudonym)` | `(BytesN<32>, Symbol, Option<BytesN<32>>)` |
+
+How it enforces the rule above:
+
+- Every parameter is typed, so a patient `Address`, a `String` or any other free-form value cannot be passed as event data.
+- It panics on the condition-revealing topic names in `shared::events::FORBIDDEN_TOPICS` (`session_recorded`, `symptom_tracked`, `outcomes_tracked`).
+
+It cannot check that `topic` is not some other diagnosis, that `content_hash` really is a hash, or that a pseudonym's salt is secret; those remain the caller's and the reviewer's responsibility. `shared::events::patient_pseudonym(env, salt, patient)` derives `sha256(salt || patient)`; only use it with a salt that is not public on-chain, otherwise anyone can recompute it for a known address.
+
+`shared/src/events.rs` has tests that assert the exact topics and data the helper publishes.
+
+**Adoption.** `referral` is the reference contract: all of its referral events go through the helper (see below). The other contracts listed in this document still publish with `env.events().publish(...)` and have not been migrated yet; the payloads documented for them below are what they emit today, not what the helper would emit.
+
+---
+
+## Referral (`referral`)
+
+All referral events are published through `shared::events::emit_redacted`. The patient address is never published, no pseudonym is emitted (the referral id is the public correlator), and `actor_role` is always `"provider"`. `content_hash` is `sha256(xdr(values))` over the values listed below, so a party that already knows the values can check them against the event.
+
+| Topic[0] | Topic[2] | `content_hash` commits to |
+|----------|----------|---------------------------|
+| `referral_created` | `referral_id` | `(clinical_summary_hash, requested_services_hash)` |
+| `referral_accepted` | `referral_id` | `estimated_appointment_date: Option<u64>` |
+| `referral_declined` | `referral_id` | `(decline_reason_hash, suggest_alternative: Option<Address>)` |
+| `referral_status_updated` | `referral_id` | `(status: Symbol, status_note_hash: Option<BytesN<32>>)` |
+| `referral_completed` | `referral_id` | `(consultation_summary_hash, recommendations_hash, followup_required: bool)` |
+| `care_summary_shared` | `referral_id` | `(from_provider, summary_type, summary_hash)` |
+| `care_summary_requested` | `referral_id` | `(requesting_provider, information_needed_hash)` |
+
+Topic[1] is `EVENT_VERSION` for every event. `provider_registry_updated` is an admin event and is still published directly.
 
 ---
 

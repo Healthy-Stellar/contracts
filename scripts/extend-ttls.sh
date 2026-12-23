@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Script to extend Soroban contract instance storage TTLs on Stellar Mainnet
+# Script to extend Soroban contract instance and WASM code TTLs on Stellar Mainnet.
+# The instance and the code are separate ledger entries with separate TTLs:
+# `stellar contract extend --id` only bumps the instance, so the code entry of
+# each distinct on-chain WASM hash is extended as well (`--wasm-hash`).
 # Designed to run as a periodic GitHub Actions cron job (every 90 days)
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +24,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Extend instance storage TTLs for all deployed contracts on Stellar Mainnet.
+Extend instance and WASM code TTLs for all deployed contracts on Stellar Mainnet.
 
 Options:
   --network <name>              Stellar network name (default: mainnet)
@@ -147,15 +150,62 @@ extend_contract_ttl() {
     local contract_id="$1"
 
     if [[ "$DRY_RUN" == true ]]; then
-        log "[DRY RUN] Would extend TTL for: $contract_id (+$LEDGERS_TO_EXTEND ledgers)"
+        log "[DRY RUN] Would extend instance TTL for: $contract_id (+$LEDGERS_TO_EXTEND ledgers)"
         return 0
     fi
 
-    log "Extending TTL for: $contract_id (+$LEDGERS_TO_EXTEND ledgers)"
+    log "Extending instance TTL for: $contract_id (+$LEDGERS_TO_EXTEND ledgers)"
     "$CLI_BIN" contract extend \
         --network "$NETWORK" \
         --source "$IDENTITY" \
         --id "$contract_id" \
+        --ledgers-to-extend "$LEDGERS_TO_EXTEND"
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Print the hash of the WASM the contract instance currently points at, by
+# fetching the on-chain code and hashing it (the code entry is keyed by this hash).
+fetch_wasm_hash() {
+    local contract_id="$1"
+    local wasm_file
+    wasm_file="$(mktemp)"
+
+    if ! "$CLI_BIN" contract fetch \
+        --network "$NETWORK" \
+        --id "$contract_id" \
+        --out-file "$wasm_file" >/dev/null; then
+        rm -f "$wasm_file"
+        return 1
+    fi
+    if [[ ! -s "$wasm_file" ]]; then
+        rm -f "$wasm_file"
+        return 1
+    fi
+
+    sha256_of "$wasm_file"
+    rm -f "$wasm_file"
+}
+
+extend_code_ttl() {
+    local wasm_hash="$1"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log "[DRY RUN] Would extend code TTL for WASM hash: $wasm_hash (+$LEDGERS_TO_EXTEND ledgers)"
+        return 0
+    fi
+
+    log "Extending code TTL for WASM hash: $wasm_hash (+$LEDGERS_TO_EXTEND ledgers)"
+    "$CLI_BIN" contract extend \
+        --network "$NETWORK" \
+        --source "$IDENTITY" \
+        --wasm-hash "$wasm_hash" \
         --ledgers-to-extend "$LEDGERS_TO_EXTEND"
 }
 
@@ -203,6 +253,10 @@ log "Found ${#CONTRACT_IDS[@]} contracts to extend"
 
 EXTENDED_COUNT=0
 FAILED_COUNT=0
+CODE_EXTENDED_COUNT=0
+CODE_FAILED_COUNT=0
+# Distinct WASM hashes, each extended once even if several contracts share it.
+WASM_HASHES=()
 
 for contract_id in "${CONTRACT_IDS[@]}"; do
     if extend_contract_ttl "$contract_id"; then
@@ -210,19 +264,43 @@ for contract_id in "${CONTRACT_IDS[@]}"; do
         check_ttl_threshold "$contract_id"
     else
         FAILED_COUNT=$((FAILED_COUNT + 1))
-        warn "Failed to extend TTL for: $contract_id"
+        warn "Failed to extend instance TTL for: $contract_id"
+    fi
+
+    if wasm_hash="$(fetch_wasm_hash "$contract_id")" && [[ -n "$wasm_hash" ]]; then
+        if [[ " ${WASM_HASHES[*]-} " != *" $wasm_hash "* ]]; then
+            WASM_HASHES+=("$wasm_hash")
+        fi
+    else
+        CODE_FAILED_COUNT=$((CODE_FAILED_COUNT + 1))
+        warn "Failed to resolve on-chain WASM hash for: $contract_id (code entry not extended)"
     fi
 done
 
+for wasm_hash in "${WASM_HASHES[@]+"${WASM_HASHES[@]}"}"; do
+    if extend_code_ttl "$wasm_hash"; then
+        CODE_EXTENDED_COUNT=$((CODE_EXTENDED_COUNT + 1))
+    else
+        CODE_FAILED_COUNT=$((CODE_FAILED_COUNT + 1))
+        warn "Failed to extend code TTL for WASM hash: $wasm_hash"
+    fi
+done
+
+TOTAL_FAILED=$((FAILED_COUNT + CODE_FAILED_COUNT))
+
 log
 log "TTL Extension Summary:"
-log "  Extended: $EXTENDED_COUNT"
-log "  Failed: $FAILED_COUNT"
-log "  Total: ${#CONTRACT_IDS[@]}"
+log "  Instances extended: $EXTENDED_COUNT"
+log "  Instances failed: $FAILED_COUNT"
+log "  Code entries extended: $CODE_EXTENDED_COUNT (distinct WASM hashes: ${#WASM_HASHES[@]})"
+log "  Code entries failed: $CODE_FAILED_COUNT"
+log "  Extended: $((EXTENDED_COUNT + CODE_EXTENDED_COUNT))"
+log "  Failed: $TOTAL_FAILED"
+log "  Total contracts: ${#CONTRACT_IDS[@]}"
 
-if [[ $FAILED_COUNT -gt 0 ]]; then
-    warn "Some contracts failed to extend. Please review and retry."
+if [[ $TOTAL_FAILED -gt 0 ]]; then
+    warn "Some instance or code entries failed to extend. Please review and retry."
     exit 1
 fi
 
-log "All TTLs extended successfully."
+log "All instance and code TTLs extended successfully."

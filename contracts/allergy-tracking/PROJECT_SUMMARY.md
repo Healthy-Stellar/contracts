@@ -48,7 +48,7 @@ A production-ready, blockchain-based allergy tracking system built on Stellar's 
 - **Platform**: Stellar Soroban
 - **Language**: Rust
 - **SDK**: soroban-sdk v23
-- **Build Target**: wasm32-unknown-unknown
+- **Build Target**: wasm32v1-none
 - **Test Framework**: Soroban testutils
 
 ### Contract Metrics
