@@ -10,14 +10,23 @@ DRY_RUN=false
 SKIP_BUILD=false
 SKIP_OPTIMIZE=false
 SKIP_INIT=false
+FORCE=false
+CHECK_CONTRACTS_ONLY=false
+LIST_CONTRACTS_ONLY=false
 CLI_BIN="${CLI_BIN:-stellar}"
-TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32-unknown-unknown/release}"
+TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32v1-none/release}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
 CONTRACTS_FILTER="${DEPLOY_CONTRACTS:-}"
 CONSTRUCTOR_CONFIG="${CONSTRUCTOR_CONFIG:-}"
 SUMMARY_FILE="${SUMMARY_FILE:-}"
 GIT_SHA="$(cd "$REPO_ROOT" && git rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
 DEPLOYMENT_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+CLI_VERSION=""
+
+# Set by deploy_contract (it runs in the current shell, not a subshell).
+DEPLOYED_ID=""
+DEPLOYED_WASM=""
+DEPLOYED_OPTIMIZED=false
 
 # A Stellar contract address: "C" followed by 55 base32 characters.
 CONTRACT_ID_REGEX='^C[A-Z2-7]{55}$'
@@ -105,6 +114,18 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN=true
             shift
             ;;
+        --force)
+            FORCE=true
+            shift
+            ;;
+        --check-contracts)
+            CHECK_CONTRACTS_ONLY=true
+            shift
+            ;;
+        --list-contracts)
+            LIST_CONTRACTS_ONLY=true
+            shift
+            ;;
         --skip-build)
             SKIP_BUILD=true
             shift
@@ -140,7 +161,9 @@ CONTRACTS=(
     provider-registry
     doctor-registry
     hospital-registry
+    Contracts
     insurer-registry
+    prior-authorization
     patient-registry
     health-records
     zk-eligibility
@@ -174,6 +197,12 @@ CONTRACTS=(
     upgrade-governance
 )
 
+# Workspace `cdylib` crates that are deliberately not deployed, as
+# "<crate>|<reason>" entries. A cdylib crate that is in neither CONTRACTS nor
+# EXCLUDED fails validate_contract_list.
+EXCLUDED=(
+)
+
 log() {
     printf '[deploy-all] %s\n' "$*" >&2
 }
@@ -181,6 +210,10 @@ log() {
 die() {
     printf '[deploy-all] error: %s\n' "$*" >&2
     exit 1
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
 wasm_path_for() {
@@ -380,11 +413,17 @@ constructor_args() {
     fi
 }
 
+# Produce an up-to-date <name>.optimized.wasm next to <name>.wasm.
+# Returns 0 when the optimized file exists and is not older than the source
+# WASM, 1 otherwise. An optimized file older than the source is never reused:
+# it is regenerated, or removed if optimization fails, so a rebuild can never
+# ship a previously optimized binary.
 optimize_wasm() {
     local wasm_path="$1"
     local optimized_path="${wasm_path%.wasm}.optimized.wasm"
 
-    if [[ "$SKIP_OPTIMIZE" == true ]]; then
+    if [[ -f "$optimized_path" && ! "$wasm_path" -nt "$optimized_path" ]]; then
+        log "optimized WASM is up to date: $(basename "$optimized_path")"
         return 0
     fi
 
@@ -397,6 +436,8 @@ optimize_wasm() {
             return 0
         }
     fi
+
+    [[ -f "$optimized_path" ]]
 }
 
 # Deploy one contract and print its validated contract ID on stdout. The CLI's
@@ -418,13 +459,14 @@ deploy_contract() {
         return 2
     fi
 
-    # Optimize WASM if not skipped
-    optimize_wasm "$wasm_path"
-
-    # Use optimized version if it exists
+    # Deploy the optimized WASM only when it was (re)built from the current
+    # source; with --skip-optimize always deploy the unoptimized WASM.
     local deploy_wasm="$wasm_path"
-    local optimized_path="${wasm_path%.wasm}.optimized.wasm"
-    [[ -f "$optimized_path" ]] && deploy_wasm="$optimized_path"
+    if [[ "$SKIP_OPTIMIZE" == false ]] && optimize_wasm "$wasm_path"; then
+        deploy_wasm="${wasm_path%.wasm}.optimized.wasm"
+        DEPLOYED_OPTIMIZED=true
+    fi
+    DEPLOYED_WASM="$deploy_wasm"
 
     # Contracts migrated to `__constructor` bind their configuration atomically
     # as part of contract creation (they no longer expose `initialize`); their
@@ -498,6 +540,20 @@ write_summary() {
 }
 
 cd "$REPO_ROOT"
+
+if [[ "$LIST_CONTRACTS_ONLY" == true ]]; then
+    printf '%s\n' "${CONTRACTS[@]}"
+    exit 0
+fi
+
+# Always check the list, including in --dry-run, so library crates or
+# forgotten cdylib crates are reported before anything is built or submitted.
+validate_contract_list || die "CONTRACTS does not match the workspace cdylib crates"
+
+if [[ "$CHECK_CONTRACTS_ONLY" == true ]]; then
+    exit 0
+fi
+
 mkdir -p "$MANIFEST_DIR"
 MANIFEST="${MANIFEST_DIR}/${NETWORK}.json"
 

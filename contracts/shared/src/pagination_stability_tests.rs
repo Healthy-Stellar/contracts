@@ -101,7 +101,8 @@ mod pagination_stability_tests {
         // Read page 0 — it is now full and immutable.
         let page0_before = get(&env, &contract, 0);
         assert_eq!(page0_before.ids.len() as u32, MAX_PAGE_SIZE);
-        assert_eq!(page0_before.has_more, true);
+        // Nothing has been pushed onto page 1 yet (#1318).
+        assert_eq!(page0_before.has_more, false);
 
         // Insert more items (they land on page 1).
         for i in MAX_PAGE_SIZE..MAX_PAGE_SIZE + 5 {
@@ -112,6 +113,7 @@ mod pagination_stability_tests {
         let page0_after = get(&env, &contract, 0);
         assert_eq!(page0_before.ids, page0_after.ids,
             "page 0 must be immutable after it was filled");
+        assert_eq!(page0_after.has_more, true);
     }
 
     #[test]
@@ -230,13 +232,48 @@ mod pagination_stability_tests {
     }
 
     #[test]
-    fn full_page_returns_next_page_index() {
+    fn full_page_with_items_after_it_has_more() {
         let env = Env::default();
         let contract = env.register(DummyContract, ());
-        for i in 0..MAX_PAGE_SIZE {
+        for i in 0..MAX_PAGE_SIZE + 1 {
             push(&env, &contract, i as u64);
         }
         let result = get(&env, &contract, 0);
         assert_eq!(result.has_more, true);
+    }
+
+    /// `has_more` is true on every page before the last non-empty one, false on
+    /// the last non-empty page, and false (with no items) beyond the end —
+    /// including when the length is an exact multiple of `MAX_PAGE_SIZE` (#1318).
+    #[test]
+    fn has_more_is_false_on_last_non_empty_page_for_all_lengths() {
+        for &count in [0u32, 1, 19, 20, 21, 40, 41].iter() {
+            let env = Env::default();
+            let contract = env.register(DummyContract, ());
+            for i in 0..count {
+                push(&env, &contract, i as u64);
+            }
+
+            // Index of the last page holding items (page 0 when the list is empty).
+            let last_page = if count == 0 { 0 } else { (count - 1) / MAX_PAGE_SIZE };
+
+            let mut seen = 0u32;
+            for page in 0..=last_page {
+                let result = get(&env, &contract, page);
+                seen += result.ids.len();
+                assert_eq!(
+                    result.has_more,
+                    page < last_page,
+                    "count={} page={}: unexpected has_more",
+                    count,
+                    page
+                );
+            }
+            assert_eq!(seen, count, "count={}: all items must be returned", count);
+
+            let beyond = get(&env, &contract, last_page + 1);
+            assert_eq!(beyond.ids.len(), 0, "count={}: page beyond end must be empty", count);
+            assert_eq!(beyond.has_more, false, "count={}: page beyond end has no more", count);
+        }
     }
 }

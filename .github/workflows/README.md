@@ -21,8 +21,12 @@ functionality:
   `#[contractimpl]` blocks from the base branch and the PR branch and
   fails when a public function is removed. A PR may bypass this by
   adding the `breaking-change` label.
-- `scripts/check-test-count.sh` — fails when `cargo test -p <crate>`
-  reports `0 passed` for a crate that has a `test.rs`.
+- `scripts/check-test-count.sh` (CI job `Non-Zero Test Count Guard`) —
+  lists workspace packages with `cargo metadata` (names are case-sensitive,
+  e.g. the root crate is `Contracts`), runs `cargo test -p <package>` for
+  every package with a `#[test]` under its `src/` or `tests/`, sums the
+  passed count over all `test result:` lines, and fails on a compile
+  failure, a failing test, or `0 passed`, reporting each case separately.
 
 ## PR template
 

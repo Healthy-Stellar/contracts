@@ -135,21 +135,35 @@ pub fn load_view_log_head(env: &Env, study_id: u64) -> ViewLogHead {
 /// head pointer. Only the new entry and the head are written, so the cost of
 /// an append does not grow with the size of the log.
 pub fn append_view_log(env: &Env, study_id: u64, record: &ViewRecord) {
-    let mut head = load_view_log_head(env, study_id);
-    let key = DataKey::ViewLog(study_id, head.count);
-    env.storage().persistent().set(&key, record);
+    let key = DataKey::ViewLog(study_id);
+    let mut logs: Vec<ViewRecord> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    logs.push_back(record.clone());
+    while logs.len() > MAX_VIEW_LOGS {
+        logs.remove(0);
+    }
+    env.storage().persistent().set(&key, &logs);
     env.storage()
         .persistent()
         .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP_AMOUNT);
 
-    head.count += 1;
-    head.last_hash = Some(record.entry_hash.clone());
-    save_view_log_head(env, study_id, &head);
+/// Persist a full view-log list for a study, enforcing the bounded cap.
+pub fn save_view_logs(env: &Env, study_id: u64, logs: &Vec<ViewRecord>) {
+    let key = DataKey::ViewLog(study_id);
+    let mut bounded = logs.clone();
+    while bounded.len() > MAX_VIEW_LOGS {
+        bounded.remove(0);
+    }
+    env.storage().persistent().set(&key, &bounded);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP_AMOUNT);
 }
 
-fn save_view_log_head(env: &Env, study_id: u64, head: &ViewLogHead) {
-    let head_key = DataKey::ViewLogHead(study_id);
-    env.storage().persistent().set(&head_key, head);
+pub fn load_view_logs(env: &Env, study_id: u64) -> Vec<ViewRecord> {
     env.storage()
         .persistent()
         .extend_ttl(&head_key, LEDGER_THRESHOLD, LEDGER_BUMP_AMOUNT);

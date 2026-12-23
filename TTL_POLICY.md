@@ -316,14 +316,28 @@ Key flags (see `./scripts/extend-ttls.sh --help` for the full list):
   `scripts/ttl-defaults.sh`; keep them in step unless you have a specific reason to diverge.
 - `--dry-run` — logs the contracts that would be extended without calling `stellar contract extend`.
 
-The script reads contract IDs out of `deployments/<network>.json` and calls `stellar contract extend`
-for each one, printing an `Extended: N / Failed: N / Total: N` summary at the end and exiting non-zero
-if any contract failed.
+The script reads contract IDs out of `deployments/<network>.json` and extends two ledger entries per
+contract, because they have separate TTLs:
+
+- **Instance entry:** `stellar contract extend --id <CONTRACT_ID>`. Without a key, the CLI extends only
+  the contract instance.
+- **Code (WASM) entry:** the script fetches the contract's on-chain WASM (`stellar contract fetch --id`),
+  takes its SHA-256 hash, and runs `stellar contract extend --wasm-hash <HASH>`. Each distinct hash is
+  extended once, even when several contracts share the same WASM.
+
+On-chain calls to `ttl_config::extend_instance_ttl` bump both entries, but a contract that is not
+called for months only stays live through this job, so the code entry must be covered here too. An
+idle contract whose instance is live but whose code is archived still rejects every call.
+
+The script prints an `Extended: N / Failed: N` summary covering instance and code entries, and exits
+non-zero if any instance or code entry failed (a contract whose WASM could not be fetched counts as a
+code-entry failure). The `Extend Contract TTLs` workflow does the same and lists failed instance and
+code entries in its job summary.
 
 ### 4. Verify success
 
-- **Script output:** confirm the `Extended: N / Failed: 0 / Total: N` summary shows every contract
-  succeeded and the process exited `0`.
+- **Script output:** confirm the summary shows `Failed: 0`, that every contract's instance and every
+  distinct WASM hash's code entry was extended, and that the process exited `0`.
 - **On-chain check:** for each contract ID, query the current TTL and confirm it is at least the
   requested `--ledgers-to-extend` value:
 
@@ -335,6 +349,20 @@ if any contract failed.
 
   The reported `liveUntilLedger` should be well ahead of the current ledger. Repeat for every entry in
   `deployments/mainnet.json`.
+- **Code entry check:** confirm the code entry also has the new TTL. Get the hash from the script
+  output (`Extending code TTL for WASM hash: <HASH>`) and print the code entry's live-until ledger.
+  Re-extending by the same amount is a no-op when the entry is already there:
+
+  ```bash
+  stellar contract extend \
+    --network mainnet \
+    --source mainnet-deployer \
+    --wasm-hash <WASM_HASH> \
+    --ledgers-to-extend 535680 \
+    --ttl-ledger-only
+  ```
+
+  The printed ledger should be as far ahead as the instance's `liveUntilLedger`.
 - **Workflow re-run:** re-run the failed `Extend Contract TTLs` job (or wait for the next scheduled
   run) and confirm it completes green. If it still fails, capture the run URL and error output in the
   tracking issue before escalating.
@@ -346,6 +374,8 @@ transaction that touches them fails until they are restored.
 
 - **Instance entry archived:** every call to the contract fails (admin, counters and registry
   pointers live there). Restore it first.
+- **Code entry archived:** every call to the contract fails as well, even though the instance is
+  live. This is the risk for idle contracts if only the instance is extended.
 - **Persistent entry archived:** only calls that read/write that key fail (e.g. one patient's
   record).
 
@@ -357,8 +387,11 @@ To restore:
 2. Restore them:
 
    ```bash
-   # Contract instance + code
+   # Contract instance
    stellar contract restore --network mainnet --source mainnet-deployer --id <CONTRACT_ID>
+
+   # Contract code (WASM) entry
+   stellar contract restore --network mainnet --source mainnet-deployer --wasm-hash <WASM_HASH>
 
    # A specific persistent key (XDR-encoded ScVal of the DataKey)
    stellar contract restore --network mainnet --source mainnet-deployer \
@@ -385,7 +418,7 @@ If the automatic TTL extension job fails (e.g. the run reported in issue #580 on
 2. **Extend manually.** Follow sections 1–4 above to extend TTLs by hand so no contract expires while
    the automation is being fixed.
 3. **Record the outcome.** Comment on the tracking issue with the run URL, the root cause, the manual
-   extension summary (`Extended/Failed/Total`), and the follow-up fix (e.g. rotate the secret, top up
+   extension summary (`Extended/Failed`, instance and code), and the follow-up fix (e.g. rotate the secret, top up
    the deployer account).
 4. **Confirm recovery.** Once the underlying cause is fixed, verify the next scheduled run succeeds
    and close the issue.

@@ -869,6 +869,50 @@ impl HealthcareAnalytics {
         Ok(())
     }
 
+    /// Set the length, in seconds, of the accounting period for the
+    /// system-wide CPU/memory budgets (admin only). Totals reset when a new
+    /// period begins.
+    pub fn set_resource_period(env: Env, admin: Address, period_seconds: u64) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::Unauthorized)?;
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        if period_seconds == 0 {
+            return Err(Error::InvalidValue);
+        }
+        shared::resource_management::set_period_length(&env, period_seconds);
+        Ok(())
+    }
+
+    /// Reset the system-wide CPU/memory usage totals and start a new
+    /// accounting period now (admin only). Emits a `usg_reset` event carrying
+    /// the totals that were cleared.
+    pub fn reset_resource_usage(env: Env, admin: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::Unauthorized)?;
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        let (cpu_used, memory_used) = shared::resource_management::get_period_usage(&env);
+        shared::resource_management::reset_period_usage(&env);
+        env.events().publish(
+            (symbol_short!("usg_reset"), admin),
+            (cpu_used, memory_used),
+        );
+        Ok(())
+    }
+
     /// Register `provider` as an authorized analytics data recorder (admin only).
     pub fn authorize_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);

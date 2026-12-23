@@ -7,21 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### financial-records — API restored to the pre-#1059 surface (#1235)
+### shared — `emit_redacted` matches `EVENTS.md`
 
 #### Changed
-- **BREAKING:** The `#1059` build fix replaced the contract with a different API. That API is
-  reverted to the original surface: `add_financial_record`, `get_financial_records`,
-  `get_records_by_date_range`, `get_records_by_type`, `grant_access`, `revoke_access`,
-  `deregister_patient(owner, max_items)`. The `initialize`, `create_record`, `get_record`,
-  `update_record_status`, `record_payment`, `submit_claim`, `process_claim`, `has_access`,
-  `get_patient_records` and `set_paused` entry points are removed. Any frontend built on the
-  `#1059` API must be ported.
-- `deregister_patient` takes a `max_items` budget and must be called repeatedly until it returns `0`.
-- Every read (`get_financial_records`, `get_records_by_date_range`, `get_records_by_type`) now
-  calls `caller.require_auth()` and requires the owner or an active grant.
-- Grant and revoke events are published as `grant` and `revoke`. Each successful read emits
-  `rec_read` (reader, patient).
+- **BREAKING:** `shared::events::emit_redacted` now takes
+  `(env, topic, record_id, content_hash, actor_role, pseudonym)` with typed
+  parameters, so an address or free-form payload can no longer be published
+  through it, and it rejects the condition-revealing topics in
+  `FORBIDDEN_TOPICS`.
+- Removed `emit_redacted_short`, which ignored its `domain`/`action`
+  arguments and published every event as `("evt", "redacted")`.
+- `patient_pseudonym` hashes the XDR of the salt and address instead of
+  converting a `Vec<Val>` to `Bytes`.
 
 ### workspace — `initialize` replaced by `__constructor` (#949)
 
@@ -98,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 - **BREAKING:** Free-text clinical content is no longer accepted or emitted in plaintext. `create_referral` takes `requested_services_hash`, `decline_referral` takes `decline_reason_hash`, `update_referral_status` takes `status_note_hash`, `complete_referral` takes `recommendations_hash`, and `request_care_summary` takes `information_needed_hash` (all `BytesN<32>`), matching the existing `reason_hash` (#1212).
-- **BREAKING:** Referral events are emitted through `shared::events::emit_redacted*` with a per-contract patient pseudonym; event payloads contain only hashes and ids (#1212).
+- **BREAKING:** Referral events are emitted through `shared::events::emit_redacted`; event topics are `(event, EVENT_VERSION, referral_id)` and data is `(content_hash, "provider", None)`. The patient address is no longer published (#1212).
 - `complete_referral` now validates the transition with `is_valid_status_transition`, so an already-`Completed` referral cannot be completed again and `completed_at` is no longer overwritten (#1211).
 - `complete_referral`, `update_referral_status`, `share_care_summary` and `request_care_summary` extend the instance TTL via `ttl_config::extend_instance_ttl` (#1211).
 

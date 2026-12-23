@@ -302,7 +302,7 @@ Comprehensive CI/CD pipeline with:
 cargo build -p allergy-management
 
 # Production build
-cargo build -p allergy-management --release --target wasm32-unknown-unknown
+cargo build -p allergy-management --release --target wasm32v1-none
 
 # Optimize WASM
 make optimize

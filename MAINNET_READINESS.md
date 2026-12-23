@@ -14,7 +14,6 @@ Complete every item before running the first mainnet deployment.
 
 ### Code quality
 
-- [ ] **BLOCKER (#998, #821):** `zk-eligibility` has no real verifier. `run_verification` is a forgeable SHA-256 tag check computed from public data (`vk`, public inputs), so anyone can forge eligibility. `verify_eligibility` and `verify_eligibility_batch` return `Error::VerifierUnavailable` while `VERIFIER_AVAILABLE` is `false`. Before enabling it: integrate a Groth16 verifier using `env.crypto().bls12_381()`, store a structured VK, bind proofs to the subject (#1085), derive the nullifier from a circuit output, and add a negative forgery test.
 - [ ] `cargo test --workspace` passes with zero failures
 - [ ] `cargo clippy --workspace -- -D warnings` produces no warnings
 - [ ] `cargo fmt --all --check` passes
@@ -53,7 +52,7 @@ Complete every item before running the first mainnet deployment.
 - [ ] WASM hashes recorded before deployment submission
 - [ ] Deployment run: `./scripts/deploy_all.sh --network mainnet`
 - [ ] `deployments/mainnet.json` populated with all deployed contract IDs
-      (status field set to `"complete"`)
+      (`status` field set to `"complete"`; schema in DEPLOYMENT.md)
 
 ### Post-deployment verification
 
@@ -68,7 +67,7 @@ Complete every item before running the first mainnet deployment.
 Once contracts are live, set up the `extend-ttls.yml` cron workflow (see
 `.github/workflows/extend-ttls.yml`) to extend contract storage TTLs on a
 weekly schedule.  The workflow will **fail loudly** (`exit 1`) if
-`deployments/mainnet.json` is missing or has `_status != "complete"`, so
+`deployments/mainnet.json` is missing or has `status != "complete"`, so
 it is safe to enable it as soon as the manifest is populated.
 
 ## How to update this document after deployment

@@ -371,7 +371,7 @@ fn test_reactivation_does_not_restore_revoked_consents() {
     let (env, client) = setup();
     let admin = Address::generate(&env);
     let (hospital, doctor) = register_two(&env, &client, &admin);
-    let purpose = String::from_str(&env, "treatment");
+    let purpose = ConsentPurpose::Treatment;
     client.grant_consent(
         &hospital,
         &doctor,
@@ -386,6 +386,30 @@ fn test_reactivation_does_not_restore_revoked_consents() {
     assert_eq!(
         client.try_check_consent(&hospital, &doctor, &purpose, &1),
         Err(Ok(ContractError::ConsentRevoked))
+    );
+}
+
+#[test]
+fn test_check_consent_denies_inactive_grantee() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let (subject, grantee) = register_two(&env, &client, &admin);
+    let purpose = ConsentPurpose::Treatment;
+    client.grant_consent(
+        &subject,
+        &grantee,
+        &1,
+        &purpose,
+        &String::from_str(&env, "explicit_consent"),
+        &0,
+    );
+
+    assert_eq!(client.check_consent(&subject, &grantee, &purpose, &1), ());
+
+    client.deactivate_entity(&admin, &grantee);
+    assert_eq!(
+        client.try_check_consent(&subject, &grantee, &purpose, &1),
+        Err(Ok(ContractError::ConsentDenied))
     );
 }
 

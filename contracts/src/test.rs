@@ -7,7 +7,7 @@ mod tests {
     };
 
     use soroban_sdk::{
-        testutils::{Address as _, MockAuth, MockAuthInvoke},
+        testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
         Address, Env, IntoVal, String, Vec,
     };
 
@@ -30,9 +30,19 @@ mod tests {
         (client, admin, institution)
     }
 
+    /// Ledger time used by the appointment tests: shortly before the
+    /// 2022-01-01 datetimes the tests schedule, so they are in the future and
+    /// within the scheduling window.
+    const APPT_TEST_NOW: u64 = 1_640_000_000;
+
+    fn set_time(env: &Env, timestamp: u64) {
+        env.ledger().with_mut(|li| li.timestamp = timestamp);
+    }
+
     fn setup_appointment_test(
         env: &Env,
     ) -> (AppointmentSchedulingClient<'static>, Address, Address) {
+        set_time(env, APPT_TEST_NOW);
         let contract_id = env.register(AppointmentScheduling, ());
         let client = AppointmentSchedulingClient::new(env, &contract_id);
 
@@ -300,6 +310,7 @@ mod tests {
         let datetime = 1640995200;
         let appointment_id = client.create_appointment(&patient, &doctor, &datetime);
 
+        set_time(&env, datetime);
         client.complete_appointment(&doctor, &appointment_id);
         let result = client.try_cancel_appointment(&patient, &appointment_id);
         assert_eq!(result, Err(Ok(Error::InvalidAppointmentStatus)));
@@ -314,6 +325,7 @@ mod tests {
         let datetime = 1640995200;
         let appointment_id = client.create_appointment(&patient, &doctor, &datetime);
 
+        set_time(&env, datetime);
         client.complete_appointment(&doctor, &appointment_id);
 
         let doctor_appointments = client.get_appointments(&doctor);
@@ -396,7 +408,8 @@ mod tests {
         // Cancel one
         client.cancel_appointment(&patient, &id2);
 
-        // Complete one
+        // Complete one (once its time has come)
+        set_time(&env, datetime1);
         client.complete_appointment(&doctor, &id1);
 
         // Check final state
@@ -412,12 +425,144 @@ mod tests {
                 AppointmentStatus::Scheduled => scheduled_count += 1,
                 AppointmentStatus::Canceled => canceled_count += 1,
                 AppointmentStatus::Completed => completed_count += 1,
+                AppointmentStatus::NoShow => panic!("unexpected no-show"),
             }
         }
 
         assert_eq!(scheduled_count, 1); // id3
         assert_eq!(canceled_count, 1); // id2
         assert_eq!(completed_count, 1); // id1
+    }
+
+    #[test]
+    fn test_doctor_can_cancel_appointment() {
+        let env = Env::default();
+        let (client, patient, doctor) = setup_appointment_test(&env);
+        env.mock_all_auths();
+
+        let appointment_id = client.create_appointment(&patient, &doctor, &1640995200);
+        client.cancel_appointment(&doctor, &appointment_id);
+
+        let appointment = client.get_appointments(&patient).get(0).unwrap();
+        assert!(matches!(appointment.status, AppointmentStatus::Canceled));
+    }
+
+    #[test]
+    fn test_unrelated_address_cannot_cancel_or_reschedule() {
+        let env = Env::default();
+        let (client, patient, doctor) = setup_appointment_test(&env);
+        let stranger = Address::generate(&env);
+        env.mock_all_auths();
+
+        let appointment_id = client.create_appointment(&patient, &doctor, &1640995200);
+        assert_eq!(
+            client.try_cancel_appointment(&stranger, &appointment_id),
+            Err(Ok(Error::UnauthorizedAppointmentAction))
+        );
+        assert_eq!(
+            client.try_reschedule_appointment(&stranger, &appointment_id, &1641081600),
+            Err(Ok(Error::UnauthorizedAppointmentAction))
+        );
+    }
+
+    #[test]
+    fn test_complete_before_datetime_fails_and_after_succeeds() {
+        let env = Env::default();
+        let (client, patient, doctor) = setup_appointment_test(&env);
+        env.mock_all_auths();
+
+        let datetime = 1640995200;
+        let appointment_id = client.create_appointment(&patient, &doctor, &datetime);
+
+        set_time(&env, datetime - 1);
+        assert_eq!(
+            client.try_complete_appointment(&doctor, &appointment_id),
+            Err(Ok(Error::InvalidDatetime))
+        );
+
+        set_time(&env, datetime + 60);
+        client.complete_appointment(&doctor, &appointment_id);
+        let appointment = client.get_appointments(&doctor).get(0).unwrap();
+        assert!(matches!(appointment.status, AppointmentStatus::Completed));
+    }
+
+    #[test]
+    fn test_appointment_beyond_schedule_window_rejected() {
+        let env = Env::default();
+        let (client, patient, doctor) = setup_appointment_test(&env);
+        env.mock_all_auths();
+
+        let max = APPT_TEST_NOW + shared::temporal::MAX_SCHEDULE_WINDOW_SECS;
+        assert_eq!(
+            client.try_create_appointment(&patient, &doctor, &(max + 1)),
+            Err(Ok(Error::InvalidDatetime))
+        );
+        // The window boundary itself is accepted.
+        let appointment_id = client.create_appointment(&patient, &doctor, &max);
+
+        // Rescheduling is held to the same window.
+        assert_eq!(
+            client.try_reschedule_appointment(&patient, &appointment_id, &(max + 1)),
+            Err(Ok(Error::InvalidDatetime))
+        );
+    }
+
+    #[test]
+    fn test_reschedule_appointment() {
+        let env = Env::default();
+        let (client, patient, doctor) = setup_appointment_test(&env);
+        env.mock_all_auths();
+
+        let appointment_id = client.create_appointment(&patient, &doctor, &1640995200);
+
+        client.reschedule_appointment(&doctor, &appointment_id, &1641081600);
+        let appointment = client.get_appointments(&patient).get(0).unwrap();
+        assert_eq!(appointment.datetime, 1641081600);
+        assert!(matches!(appointment.status, AppointmentStatus::Scheduled));
+
+        // Cannot move an appointment into the past.
+        assert_eq!(
+            client.try_reschedule_appointment(&patient, &appointment_id, &APPT_TEST_NOW),
+            Err(Ok(Error::InvalidDatetime))
+        );
+
+        // Cannot reschedule once it is no longer scheduled.
+        client.cancel_appointment(&patient, &appointment_id);
+        assert_eq!(
+            client.try_reschedule_appointment(&patient, &appointment_id, &1641168000),
+            Err(Ok(Error::InvalidAppointmentStatus))
+        );
+    }
+
+    #[test]
+    fn test_mark_no_show() {
+        let env = Env::default();
+        let (client, patient, doctor) = setup_appointment_test(&env);
+        env.mock_all_auths();
+
+        let datetime = 1640995200;
+        let appointment_id = client.create_appointment(&patient, &doctor, &datetime);
+
+        // Not before the appointment time.
+        assert_eq!(
+            client.try_mark_no_show(&doctor, &appointment_id),
+            Err(Ok(Error::InvalidDatetime))
+        );
+
+        set_time(&env, datetime + 3_600);
+        // Only the doctor may record a no-show.
+        assert_eq!(
+            client.try_mark_no_show(&patient, &appointment_id),
+            Err(Ok(Error::UnauthorizedAppointmentAction))
+        );
+        client.mark_no_show(&doctor, &appointment_id);
+
+        let appointment = client.get_appointments(&doctor).get(0).unwrap();
+        assert!(matches!(appointment.status, AppointmentStatus::NoShow));
+        assert_eq!(
+            client.try_complete_appointment(&doctor, &appointment_id),
+            Err(Ok(Error::InvalidAppointmentStatus))
+        );
     }
 
     // =========================================================================

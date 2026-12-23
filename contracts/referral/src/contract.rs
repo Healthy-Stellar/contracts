@@ -1,8 +1,7 @@
 use crate::types::{DataKey, Error, Referral, ReferralStatus};
-use shared::privacy::validate_nonzero_address;
 use shared::counters::safe_increment;
 use shared::pagination::{self, PageParams};
-use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, IntoVal, Symbol, Vec, vec};
+use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol, Val, Vec, vec};
 
 /// Maximum number of referral ids stored in a single index page.
 const INDEX_PAGE_SIZE: u32 = 20;
@@ -10,13 +9,49 @@ const INDEX_PAGE_SIZE: u32 = 20;
 #[contract]
 pub struct ReferralContract;
 
+/// Publishes a referral event through `shared::events::emit_redacted`.
+///
+/// The event carries only the referral id, a SHA-256 commitment to the
+/// event-specific values (`payload`, XDR-encoded) and the `provider` actor
+/// role. The patient address is never published, and no pseudonym is
+/// emitted: the referral id is the public correlator.
+fn emit_referral_event<T>(env: &Env, topic: &str, referral_id: u64, payload: &T)
+where
+    T: IntoVal<Env, Val> + Clone,
+{
+    let content_hash: BytesN<32> = env.crypto().sha256(&payload.clone().to_xdr(env)).into();
+    shared::events::emit_redacted(
+        env,
+        Symbol::new(env, topic),
+        referral_id,
+        content_hash,
+        Symbol::new(env, "provider"),
+        None,
+    );
+}
+
 #[contractimpl]
 impl ReferralContract {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     /// Runs atomically at deployment, so the admin and provider registry cannot
     /// be chosen by a front-runner.
     pub fn __constructor(env: Env, admin: Address, provider_registry: Address) {
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
-        validate_nonzero_address(&provider_registry).expect("provider registry address must not be zero");
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -38,7 +73,6 @@ impl ReferralContract {
             return Err(Error::NotAuthorized);
         }
         admin.require_auth();
-        validate_nonzero_address(&provider_registry).map_err(|_| Error::InvalidAddress)?;
         env.storage()
             .instance()
             .set(&DataKey::ProviderRegistry, &provider_registry);
@@ -137,9 +171,6 @@ impl ReferralContract {
         requested_services_hash: BytesN<32>,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&referring_provider).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&patient_id).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&referred_to).map_err(|_| Error::InvalidAddress)?;
         referring_provider.require_auth();
 
         if !Self::is_provider_registered(&env, &referring_provider) {
@@ -197,12 +228,11 @@ impl ReferralContract {
 
         // Emit events for extended data that is not stored in the state struct to save space.
         // Only hashes are published; no free-text clinical content leaves the contract.
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_created"),
+            "referral_created",
             referral_id,
-            &referral.patient_id,
-            (clinical_summary_hash, requested_services_hash),
+            &(clinical_summary_hash, requested_services_hash),
         );
 
         Ok(referral_id)
@@ -217,7 +247,6 @@ impl ReferralContract {
         caller: Address,
         referral_id: u64,
     ) -> Result<Referral, Error> {
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
 
         let referral: Referral = env
@@ -245,7 +274,6 @@ impl ReferralContract {
         page: u32,
         page_size: u32,
     ) -> Result<Vec<u64>, Error> {
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
         Self::read_index_page(
             &env,
@@ -264,7 +292,6 @@ impl ReferralContract {
         page: u32,
         page_size: u32,
     ) -> Result<Vec<u64>, Error> {
-        validate_nonzero_address(&patient).map_err(|_| Error::InvalidAddress)?;
         patient.require_auth();
         Self::read_index_page(
             &env,
@@ -282,7 +309,6 @@ impl ReferralContract {
         estimated_appointment_date: Option<u64>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -307,13 +333,7 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
-            &env,
-            Symbol::new(&env, "referral_accepted"),
-            referral_id,
-            &referral.patient_id,
-            estimated_appointment_date,
-        );
+        emit_referral_event(&env, "referral_accepted", referral_id, &estimated_appointment_date);
 
         Ok(())
     }
@@ -326,9 +346,7 @@ impl ReferralContract {
         suggest_alternative: Option<Address>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         if let Some(alt) = &suggest_alternative {
-            validate_nonzero_address(alt).map_err(|_| Error::InvalidAddress)?;
         }
         receiving_provider.require_auth();
 
@@ -353,12 +371,11 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_declined"),
+            "referral_declined",
             referral_id,
-            &referral.patient_id,
-            (decline_reason_hash, suggest_alternative),
+            &(decline_reason_hash, suggest_alternative),
         );
 
         Ok(())
@@ -397,7 +414,6 @@ impl ReferralContract {
         status_note_hash: Option<BytesN<32>>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&provider_id).map_err(|_| Error::InvalidAddress)?;
         provider_id.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -458,12 +474,11 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_status_updated"),
+            "referral_status_updated",
             referral_id,
-            &referral.patient_id,
-            (status, status_note_hash),
+            &(status, status_note_hash),
         );
 
         Ok(())
@@ -478,7 +493,6 @@ impl ReferralContract {
         followup_required: bool,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&receiving_provider).map_err(|_| Error::InvalidAddress)?;
         receiving_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -504,16 +518,11 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_completed"),
+            "referral_completed",
             referral_id,
-            &referral.patient_id,
-            (
-                consultation_summary_hash,
-                recommendations_hash,
-                followup_required,
-            ),
+            &(consultation_summary_hash, recommendations_hash, followup_required),
         );
 
         Ok(())
@@ -527,7 +536,6 @@ impl ReferralContract {
         summary_hash: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&from_provider).map_err(|_| Error::InvalidAddress)?;
         from_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -543,12 +551,11 @@ impl ReferralContract {
             return Err(Error::NotAuthorized);
         }
 
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "care_summary_shared"),
+            "care_summary_shared",
             referral_id,
-            &referral.patient_id,
-            (from_provider, summary_type, summary_hash),
+            &(from_provider, summary_type, summary_hash),
         );
 
         Ok(())
@@ -561,7 +568,6 @@ impl ReferralContract {
         information_needed_hash: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&requesting_provider).map_err(|_| Error::InvalidAddress)?;
         requesting_provider.require_auth();
 
         ttl_config::extend_operational_ttl_if_exists(&env, &DataKey::Referral(referral_id));
@@ -577,12 +583,11 @@ impl ReferralContract {
             return Err(Error::NotAuthorized);
         }
 
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "care_summary_requested"),
+            "care_summary_requested",
             referral_id,
-            &referral.patient_id,
-            (requesting_provider, information_needed_hash),
+            &(requesting_provider, information_needed_hash),
         );
 
         Ok(())

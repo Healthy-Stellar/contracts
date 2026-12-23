@@ -26,7 +26,7 @@ fn register_hospital_with_anchor(
         &issuer,
         &dummy_hash(env, 1),
         &dummy_hash(env, 2),
-        &4_100_000_000_u64,
+        &60_000_000_u64,
         &dummy_hash(env, 3),
     );
 }
@@ -89,7 +89,7 @@ fn test_register_hospital_requires_admin() {
         &issuer,
         &dummy_hash(&env, 1),
         &dummy_hash(&env, 2),
-        &4_100_000_000_u64,
+        &60_000_000_u64,
         &dummy_hash(&env, 3),
     );
 
@@ -164,7 +164,7 @@ fn test_duplicate_registration() {
         &issuer,
         &dummy_hash(&env, 4),
         &dummy_hash(&env, 5),
-        &4_100_000_000_u64,
+        &60_000_000_u64,
         &dummy_hash(&env, 6),
     );
 
@@ -231,6 +231,161 @@ fn test_expired_hospital_credential_disables_membership() {
         &String::from_str(&env, "Should fail"),
     );
     assert_eq!(result, Err(Ok(ContractError::CredentialExpired)));
+}
+
+/// Register a hospital whose credential expires at `expires_at` and return
+/// `(hospital_wallet, issuer)`.
+fn setup_hospital_expiring(
+    env: &Env,
+    client: &HospitalRegistryClient<'_>,
+    expires_at: u64,
+) -> (Address, Address) {
+    let hospital_wallet = Address::generate(env);
+    let issuer = Address::generate(env);
+    client.register_hospital(
+        &hospital_wallet,
+        &String::from_str(env, "City Hospital"),
+        &String::from_str(env, "456 Oak Ave"),
+        &String::from_str(env, "General Services"),
+        &issuer,
+        &dummy_hash(env, 1),
+        &dummy_hash(env, 2),
+        &expires_at,
+        &dummy_hash(env, 3),
+    );
+    (hospital_wallet, issuer)
+}
+
+#[test]
+fn test_expired_hospital_is_active_again_after_renewal() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(HospitalRegistry, (&admin,));
+    let client = HospitalRegistryClient::new(&env, &contract_id);
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 100);
+
+    let (wallet, issuer) = setup_hospital_expiring(&env, &client, 150);
+    env.ledger().with_mut(|li| li.timestamp = 151);
+    assert!(!client.is_hospital_active(&wallet));
+
+    client.renew_hospital_credential(
+        &wallet,
+        &issuer,
+        &dummy_hash(&env, 4),
+        &dummy_hash(&env, 5),
+        &10_000_u64,
+        &dummy_hash(&env, 6),
+    );
+
+    assert!(client.is_hospital_active(&wallet));
+    let hospital = client.get_hospital(&wallet);
+    assert_eq!(hospital.credential.expires_at, 10_000);
+    assert_eq!(hospital.credential.credential_hash, dummy_hash(&env, 4));
+    assert_eq!(hospital.name, String::from_str(&env, "City Hospital"));
+}
+
+#[test]
+fn test_revoked_hospital_cannot_be_renewed_until_reinstated() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(HospitalRegistry, (&admin,));
+    let client = HospitalRegistryClient::new(&env, &contract_id);
+    env.mock_all_auths();
+
+    let (wallet, issuer) = setup_hospital_expiring(&env, &client, 1_000);
+    client.revoke_hospital_credential(&admin, &wallet);
+
+    let result = client.try_renew_hospital_credential(
+        &wallet,
+        &issuer,
+        &dummy_hash(&env, 4),
+        &dummy_hash(&env, 5),
+        &10_000_u64,
+        &dummy_hash(&env, 6),
+    );
+    assert_eq!(result, Err(Ok(ContractError::CredentialRevoked)));
+    assert!(!client.is_hospital_active(&wallet));
+
+    // Only the admin may reinstate.
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_reinstate_hospital(&stranger, &wallet),
+        Err(Ok(ContractError::NotAuthorized))
+    );
+
+    client.reinstate_hospital(&admin, &wallet);
+    assert!(client.is_hospital_active(&wallet));
+
+    client.renew_hospital_credential(
+        &wallet,
+        &issuer,
+        &dummy_hash(&env, 4),
+        &dummy_hash(&env, 5),
+        &10_000_u64,
+        &dummy_hash(&env, 6),
+    );
+    assert_eq!(client.get_hospital(&wallet).credential.expires_at, 10_000);
+}
+
+#[test]
+fn test_renewal_preserves_configuration() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(HospitalRegistry, (&admin,));
+    let client = HospitalRegistryClient::new(&env, &contract_id);
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 100);
+
+    let (wallet, issuer) = setup_hospital_expiring(&env, &client, 150);
+    let config = sample_config(&env);
+    client.set_hospital_config(&wallet, &wallet, &config);
+
+    env.ledger().with_mut(|li| li.timestamp = 151);
+    client.renew_hospital_credential(
+        &wallet,
+        &issuer,
+        &dummy_hash(&env, 4),
+        &dummy_hash(&env, 5),
+        &10_000_u64,
+        &dummy_hash(&env, 6),
+    );
+
+    assert_eq!(client.get_hospital_config(&wallet), config);
+}
+
+#[test]
+fn test_renewal_rejects_lifetime_above_maximum() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(HospitalRegistry, (&admin,));
+    let client = HospitalRegistryClient::new(&env, &contract_id);
+    env.mock_all_auths();
+
+    let (wallet, issuer) = setup_hospital_expiring(&env, &client, 1_000);
+    let now = env.ledger().timestamp();
+    let result = client.try_renew_hospital_credential(
+        &wallet,
+        &issuer,
+        &dummy_hash(&env, 4),
+        &dummy_hash(&env, 5),
+        &(now + MAX_CREDENTIAL_LIFETIME + 1),
+        &dummy_hash(&env, 6),
+    );
+    assert_eq!(result, Err(Ok(ContractError::InvalidCredentialExpiry)));
+}
+
+#[test]
+fn test_set_admin_rejects_contract_address() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(HospitalRegistry, (&admin,));
+    let client = HospitalRegistryClient::new(&env, &contract_id);
+    env.mock_all_auths();
+
+    let result = client.try_set_admin(&admin, &contract_id);
+    assert_eq!(result, Err(Ok(ContractError::InvalidAdmin)));
+    assert_eq!(client.get_admin(), Some(admin));
 }
 
 /// Build a fully-populated [`HospitalConfig`] exercising every field.
@@ -491,7 +646,7 @@ fn test_set_hospital_config_admin_override() {
         &issuer,
         &dummy_hash(&env, 1),
         &dummy_hash(&env, 2),
-        &4_100_000_000_u64,
+        &60_000_000_u64,
         &dummy_hash(&env, 3),
     );
 

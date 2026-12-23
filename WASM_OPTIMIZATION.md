@@ -364,14 +364,14 @@ The `wasm-size-check.yml` workflow runs on every PR:
 ### Build Failures
 
 **Common issues:**
-- Missing wasm32-unknown-unknown target
+- Missing wasm32v1-none target
 - Incompatible dependencies
 - Feature flag conflicts
 
 **Solutions:**
 ```bash
 # Add WASM target
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Clean and rebuild
 cargo clean
@@ -486,7 +486,7 @@ strip = true
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # WASM target
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 
 # Binaryen (wasm-opt)
 brew install binaryen  # macOS

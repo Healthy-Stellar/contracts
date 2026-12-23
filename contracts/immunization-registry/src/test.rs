@@ -145,6 +145,31 @@ fn test_record_immunization_rejects_unregistered_provider() {
     assert!(res.is_err());
 }
 
+fn record_hep_b(
+    env: &Env,
+    client: &ImmunizationRegistryClient<'static>,
+    patient_id: &Address,
+    provider_id: &Address,
+) -> u64 {
+    client.record_immunization(&VaccineRecord {
+        patient_id: patient_id.clone(),
+        provider_id: provider_id.clone(),
+        vaccine_name: String::from_str(env, "Hepatitis B"),
+        cvx_code: String::from_str(env, "CVX_43"),
+        lot_number: String::from_str(env, "LOT_12345"),
+        manufacturer: String::from_str(env, "SANOFI"),
+        administration_date: 1690000000,
+        expiration_date: 1790000000,
+        dose_number: 1,
+        route: Symbol::new(env, "IM"),
+        site: Symbol::new(env, "DELTOID"),
+    }, &None)
+}
+
+fn desc_hash(env: &Env, byte: u8) -> BytesN<32> {
+    BytesN::from_array(env, &[byte; 32])
+}
+
 #[test]
 fn test_record_adverse_event() {
     let (env, client, registry, admin, regulator) = setup();
@@ -152,26 +177,13 @@ fn test_record_adverse_event() {
     let patient_id = Address::generate(&env);
     let provider_id = Address::generate(&env);
     register_provider(&env, &registry, &admin, &provider_id);
-
-    let id = client.record_immunization(&VaccineRecord {
-        patient_id: patient_id.clone(),
-        provider_id: provider_id.clone(),
-        vaccine_name: String::from_str(&env, "Hepatitis B"),
-        cvx_code: String::from_str(&env, "CVX_43"),
-        lot_number: String::from_str(&env, "LOT_12345"),
-        manufacturer: String::from_str(&env, "SANOFI"),
-        administration_date: 1690000000,
-        expiration_date: 1790000000,
-        dose_number: 1,
-        route: Symbol::new(&env, "IM"),
-        site: Symbol::new(&env, "DELTOID"),
-    }, &None);
+    let id = record_hep_b(&env, &client, &patient_id, &provider_id);
 
     // Provider can report.
     client.record_adverse_event(
         &id,
         &provider_id,
-        &String::from_str(&env, "Slight fever"),
+        &desc_hash(&env, 1),
         &Symbol::new(&env, "MILD"),
         &1690086400,
     );
@@ -180,8 +192,8 @@ fn test_record_adverse_event() {
     client.record_adverse_event(
         &id,
         &patient_id,
-        &String::from_str(&env, "Arm soreness"),
-        &Symbol::new(&env, "MILD"),
+        &desc_hash(&env, 2),
+        &Symbol::new(&env, "MODERATE"),
         &1690086400,
     );
 
@@ -189,8 +201,8 @@ fn test_record_adverse_event() {
     client.record_adverse_event(
         &id,
         &regulator,
-        &String::from_str(&env, "Regulatory follow-up"),
-        &Symbol::new(&env, "LOW"),
+        &desc_hash(&env, 3),
+        &Symbol::new(&env, "SEVERE"),
         &1690086400,
     );
 
@@ -199,21 +211,186 @@ fn test_record_adverse_event() {
     let res = client.try_record_adverse_event(
         &id,
         &outsider,
-        &String::from_str(&env, "Unauthorized"),
-        &Symbol::new(&env, "NONE"),
+        &desc_hash(&env, 4),
+        &Symbol::new(&env, "MILD"),
         &1690086400,
     );
-    assert!(res.is_err());
+    assert_eq!(res, Err(Ok(Error::NotAuthorized)));
 
     // Non-existent immunization ID is rejected.
     let res2 = client.try_record_adverse_event(
         &999,
         &provider_id,
-        &String::from_str(&env, "NA"),
-        &Symbol::new(&env, "NONE"),
+        &desc_hash(&env, 5),
+        &Symbol::new(&env, "MILD"),
         &1690086400,
     );
-    assert!(res2.is_err());
+    assert_eq!(res2, Err(Ok(Error::RecordNotFound)));
+}
+
+#[test]
+fn test_get_adverse_events_authorized_roles_only() {
+    let (env, client, registry, admin, regulator) = setup();
+
+    let patient_id = Address::generate(&env);
+    let provider_id = Address::generate(&env);
+    register_provider(&env, &registry, &admin, &provider_id);
+    let id = record_hep_b(&env, &client, &patient_id, &provider_id);
+
+    client.record_adverse_event(
+        &id,
+        &provider_id,
+        &desc_hash(&env, 1),
+        &Symbol::new(&env, "MILD"),
+        &1690086400,
+    );
+
+    for reader in [&patient_id, &provider_id, &regulator] {
+        let events = client.get_adverse_events(&id, reader);
+        assert_eq!(events.len(), 1);
+        let event = events.get(0).unwrap();
+        assert_eq!(event.reporter, provider_id);
+        assert_eq!(event.description_hash, desc_hash(&env, 1));
+        assert_eq!(event.severity, Symbol::new(&env, "MILD"));
+        assert_eq!(event.onset_date, 1690086400);
+    }
+
+    let outsider = Address::generate(&env);
+    assert_eq!(
+        client.try_get_adverse_events(&id, &outsider),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn test_adverse_event_rejects_invalid_onset_and_severity() {
+    let (env, client, registry, admin, _regulator) = setup();
+
+    let patient_id = Address::generate(&env);
+    let provider_id = Address::generate(&env);
+    register_provider(&env, &registry, &admin, &provider_id);
+    let id = record_hep_b(&env, &client, &patient_id, &provider_id);
+
+    // Onset before the vaccine was administered.
+    assert_eq!(
+        client.try_record_adverse_event(
+            &id,
+            &provider_id,
+            &desc_hash(&env, 1),
+            &Symbol::new(&env, "MILD"),
+            &1689999999,
+        ),
+        Err(Ok(Error::InvalidOnsetDate))
+    );
+
+    // Onset in the future.
+    let future = env.ledger().timestamp() + 1;
+    assert_eq!(
+        client.try_record_adverse_event(
+            &id,
+            &provider_id,
+            &desc_hash(&env, 1),
+            &Symbol::new(&env, "MILD"),
+            &future,
+        ),
+        Err(Ok(Error::InvalidOnsetDate))
+    );
+
+    // Unknown severity.
+    assert_eq!(
+        client.try_record_adverse_event(
+            &id,
+            &provider_id,
+            &desc_hash(&env, 1),
+            &Symbol::new(&env, "LOW"),
+            &1690086400,
+        ),
+        Err(Ok(Error::InvalidSeverity))
+    );
+
+    // Onset exactly at administration and exactly now are both accepted.
+    client.record_adverse_event(
+        &id,
+        &provider_id,
+        &desc_hash(&env, 1),
+        &Symbol::new(&env, "MILD"),
+        &1690000000,
+    );
+    client.record_adverse_event(
+        &id,
+        &provider_id,
+        &desc_hash(&env, 2),
+        &Symbol::new(&env, "LIFE_THREATENING"),
+        &env.ledger().timestamp(),
+    );
+    assert_eq!(client.get_adverse_events(&id, &patient_id).len(), 2);
+}
+
+#[test]
+fn test_adverse_events_capped_per_immunization() {
+    let (env, client, registry, admin, _regulator) = setup();
+
+    let patient_id = Address::generate(&env);
+    let provider_id = Address::generate(&env);
+    register_provider(&env, &registry, &admin, &provider_id);
+    let id = record_hep_b(&env, &client, &patient_id, &provider_id);
+
+    for i in 0..MAX_ADVERSE_EVENTS {
+        client.record_adverse_event(
+            &id,
+            &provider_id,
+            &desc_hash(&env, i as u8),
+            &Symbol::new(&env, "MILD"),
+            &1690086400,
+        );
+    }
+    assert_eq!(
+        client.try_record_adverse_event(
+            &id,
+            &provider_id,
+            &desc_hash(&env, 99),
+            &Symbol::new(&env, "MILD"),
+            &1690086400,
+        ),
+        Err(Ok(Error::TooManyAdverseEvents))
+    );
+}
+
+#[test]
+fn test_adverse_events_by_lot_regulator_paging() {
+    let (env, client, registry, admin, regulator) = setup();
+
+    let provider_id = Address::generate(&env);
+    register_provider(&env, &registry, &admin, &provider_id);
+    let patient_a = Address::generate(&env);
+    let patient_b = Address::generate(&env);
+    let id_a = record_hep_b(&env, &client, &patient_a, &provider_id);
+    let id_b = record_hep_b(&env, &client, &patient_b, &provider_id);
+
+    client.record_adverse_event(&id_a, &patient_a, &desc_hash(&env, 1), &Symbol::new(&env, "MILD"), &1690086400);
+    client.record_adverse_event(&id_b, &patient_b, &desc_hash(&env, 2), &Symbol::new(&env, "SEVERE"), &1690086400);
+    client.record_adverse_event(&id_a, &provider_id, &desc_hash(&env, 3), &Symbol::new(&env, "MODERATE"), &1690086400);
+
+    // Lot lookup is normalized like the other lot queries.
+    let lot = String::from_str(&env, " lot_12345 ");
+    assert_eq!(client.get_lot_adverse_event_count(&lot, &regulator), 3);
+
+    let page1 = client.get_adverse_events_by_lot(&lot, &regulator, &0, &2);
+    assert_eq!(page1.len(), 2);
+    assert_eq!(page1.get(0).unwrap().immunization_id, id_a);
+    assert_eq!(page1.get(1).unwrap().immunization_id, id_b);
+    let page2 = client.get_adverse_events_by_lot(&lot, &regulator, &2, &2);
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2.get(0).unwrap().event.description_hash, desc_hash(&env, 3));
+
+    assert_eq!(
+        client.try_get_adverse_events_by_lot(&lot, &provider_id, &0, &10),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(
+        client.try_get_lot_adverse_event_count(&lot, &patient_a),
+        Err(Ok(Error::NotAuthorized))
+    );
 }
 
 #[test]

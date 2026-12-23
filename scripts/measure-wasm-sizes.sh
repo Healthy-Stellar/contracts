@@ -16,7 +16,7 @@ NC='\033[0m' # No Color
 
 # Build all contracts first
 echo "Building all contracts..."
-cargo build --release --target wasm32-unknown-unknown --workspace
+cargo build --release --target wasm32v1-none --workspace
 
 echo ""
 echo "==================================="
@@ -53,7 +53,7 @@ CONTRACT_COUNT=0
 OVER_LIMIT=0
 
 # Find all WASM files
-WASM_DIR="target/wasm32-unknown-unknown/release"
+WASM_DIR="target/wasm32v1-none/release"
 
 if [ ! -d "$WASM_DIR" ]; then
     echo "Error: WASM directory not found. Please build contracts first."

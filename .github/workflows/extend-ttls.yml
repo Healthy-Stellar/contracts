@@ -81,8 +81,9 @@ jobs:
             exit 1
           fi
 
-          # The manifest MUST have _status == "complete".
-          STATUS=$(python3 -c "import json, sys; d=json.load(open('$MANIFEST')); print(d.get('_status',''))")
+          # The manifest MUST have status == "complete" (schema: DEPLOYMENT.md,
+          # written by scripts/deploy_all.sh).
+          STATUS=$(jq -r '.status // ""' "$MANIFEST")
           # A scheduled run before the first deployment has nothing to extend:
           # skip quietly instead of failing (and alerting) every week.
           if [ "${{ github.event_name }}" = "schedule" ] && [ "$STATUS" = "not-yet-deployed" ]; then
@@ -91,7 +92,7 @@ jobs:
             exit 0
           fi
           if [ "$STATUS" != "complete" ]; then
-            echo "::error::Manifest '${MANIFEST}' exists but _status='${STATUS}' (expected 'complete')."
+            echo "::error::Manifest '${MANIFEST}' exists but status='${STATUS}' (expected 'complete')."
             echo "  Either the deployment did not finish, or contracts are not yet deployed."
             echo "  Check MAINNET_READINESS.md for the current deployment state."
             exit 1
@@ -101,7 +102,8 @@ jobs:
           echo "Manifest '${MANIFEST}' is present and complete."
 
   # ──────────────────────────────────────────────────────────────────────────
-  # extend-ttls: Enumerate deployed contracts from the manifest and bump TTLs.
+  # extend-ttls: Enumerate deployed contracts from the manifest and bump the
+  # TTLs of their instance entries and of each distinct WASM code entry.
   # Only runs when ttl-monitoring passes (manifest verified complete).
   # ──────────────────────────────────────────────────────────────────────────
   extend-ttls:
@@ -124,6 +126,9 @@ jobs:
             exit 1
           fi
 
+      # `--secret-key` is a boolean "prompt for the key" flag, not a value
+      # option. The CLI reads the key from SOROBAN_SECRET_KEY instead, which
+      # also keeps it out of the process's command line.
       - name: Configure identity
         env:
           STELLAR_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
@@ -166,8 +171,13 @@ jobs:
           FAILED=0
           SUCCEEDED=0
           FAILED_CONTRACTS=""
+          # The instance and the WASM code are separate ledger entries with
+          # separate TTLs; `--id` alone only extends the instance. Collect the
+          # on-chain WASM hash of every contract and extend each distinct
+          # code entry once with `--wasm-hash`.
+          WASM_HASHES=""
           while IFS= read -r contract_id; do
-            echo "Extending TTL for contract: ${contract_id}"
+            echo "Extending instance TTL for contract: ${contract_id}"
             if stellar contract extend \
               --id "$contract_id" \
               --source extender \
@@ -175,31 +185,66 @@ jobs:
               --ledgers-to-extend "$LEDGERS_TO_EXTEND"; then
               SUCCEEDED=$((SUCCEEDED + 1))
             else
-              echo "::warning::Failed to extend TTL for ${contract_id}"
+              echo "::warning::Failed to extend instance TTL for ${contract_id}"
               FAILED=$((FAILED + 1))
-              FAILED_CONTRACTS="${FAILED_CONTRACTS}${contract_id}\n"
+              FAILED_CONTRACTS="${FAILED_CONTRACTS}instance ${contract_id}\n"
             fi
+
+            WASM_FILE="$(mktemp)"
+            if stellar contract fetch \
+              --id "$contract_id" \
+              --network "$NETWORK" \
+              --out-file "$WASM_FILE" >/dev/null && [ -s "$WASM_FILE" ]; then
+              WASM_HASH="$(sha256sum "$WASM_FILE" | awk '{print $1}')"
+              echo "Contract ${contract_id} uses WASM hash ${WASM_HASH}"
+              WASM_HASHES="${WASM_HASHES}${WASM_HASH}"$'\n'
+            else
+              echo "::warning::Failed to fetch on-chain WASM for ${contract_id}; code entry not extended"
+              FAILED=$((FAILED + 1))
+              FAILED_CONTRACTS="${FAILED_CONTRACTS}code (fetch) ${contract_id}\n"
+            fi
+            rm -f "$WASM_FILE"
           done <<< "$CONTRACT_IDS"
+
+          CODE_SUCCEEDED=0
+          UNIQUE_HASHES="$(printf '%s' "$WASM_HASHES" | sort -u | sed '/^$/d')"
+          if [ -n "$UNIQUE_HASHES" ]; then
+            while IFS= read -r wasm_hash; do
+              echo "Extending code TTL for WASM hash: ${wasm_hash}"
+              if stellar contract extend \
+                --wasm-hash "$wasm_hash" \
+                --source extender \
+                --network "$NETWORK" \
+                --ledgers-to-extend "$LEDGERS_TO_EXTEND"; then
+                CODE_SUCCEEDED=$((CODE_SUCCEEDED + 1))
+              else
+                echo "::warning::Failed to extend code TTL for WASM hash ${wasm_hash}"
+                FAILED=$((FAILED + 1))
+                FAILED_CONTRACTS="${FAILED_CONTRACTS}code ${wasm_hash}\n"
+              fi
+            done <<< "$UNIQUE_HASHES"
+          fi
 
           echo "### TTL Extension Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- Network: \`${NETWORK}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Ledgers to extend: \`${LEDGERS_TO_EXTEND}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Succeeded: ${SUCCEEDED}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Failed: ${FAILED}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Instances succeeded: ${SUCCEEDED}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Code entries succeeded: ${CODE_SUCCEEDED}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Failed (instance + code): ${FAILED}" >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$FAILED" -gt 0 ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "#### Contracts that failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "#### Entries that failed" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             printf "%b" "$FAILED_CONTRACTS" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::${FAILED} contract(s) failed to have their TTL extended."
+            echo "::error::${FAILED} instance or code entry extension(s) failed."
             echo "::error::Re-run this workflow manually (workflow_dispatch) to retry the failed contracts."
             exit 1
           fi
 
-          echo "All contract TTLs extended successfully."
+          echo "All contract instance and code TTLs extended successfully."
 
   # ──────────────────────────────────────────────────────────────────────────
   # alert-on-failure: Any failure (manifest gate or extension) opens a

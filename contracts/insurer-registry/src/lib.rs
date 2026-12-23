@@ -14,17 +14,17 @@
 //!
 //! **Audit Controls:** Insurer registration events logged with insurer address and name. Network
 //! participation events tracked. Policy information update events recorded. Claims approval authority
-//! logged. Insurer deactivation events tracked.
+//! logged. Insurer deactivation events tracked. Every credential revocation and reinstatement is
+//! appended to a bounded per-insurer status history (`get_status_history`), so the original
+//! revocation stays readable after the insurer is reinstated.
 //!
 //! **Data Retention Policy:** Insurer records retained indefinitely for claims history. Network
 //! participation status maintained. Policy information persisted for contract validation. Deactivated
 //! insurers retain historical data without deletion.
 //!
-//! **Encryption/Integrity:** Insurer addresses validated via nonzero checks. Address immutable
-//! once registered. Insurer metadata stored encrypted in persistent state. Network participation
-//! status validated before claims processing.
+//! **Encryption/Integrity:** Insurer address immutable once registered. Insurer metadata stored
+//! encrypted in persistent state. Network participation status validated before claims processing.
 
-use shared::privacy::validate_nonzero_address;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
     String, Symbol, Vec,
@@ -43,13 +43,37 @@ pub enum Error {
     ReviewerNotFound = 4,
     NoReviewersFound = 5,
     NotAuthorized = 6,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 7,
     PlanNotFound = 8,
     BatchSizeExceeded = 9,
     InvalidCredentialExpiry = 10,
+    AlreadyRevoked = 11,
+    NotRevoked = 12,
 }
 
 pub const MAX_CREDENTIAL_LIFETIME: u64 = 2 * 365 * 24 * 60 * 60;
+
+/// Maximum number of entries kept in an insurer's status history. Once full,
+/// the oldest entry is dropped to make room for the newest.
+pub const MAX_STATUS_HISTORY: u32 = 50;
+
+/// A single entry in an insurer's credential status history. Appended on every
+/// revocation and reinstatement, following `doctor-registry`'s `status_history`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusChange {
+    /// `true` for a revocation, `false` for a reinstatement.
+    pub revoked: bool,
+    /// Revocation reason code; `None` for reinstatements.
+    pub reason: Option<Symbol>,
+    /// Admin that performed the change.
+    pub by: Address,
+    /// Ledger timestamp of the change.
+    pub at: u64,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +119,8 @@ pub enum DataKey {
     CoveragePlanCounter(Address),
     Admin,
     TrustedIssuer(Address),
+    /// insurer_wallet -> Vec<StatusChange> (bounded by `MAX_STATUS_HISTORY`)
+    StatusHistory(Address),
 }
 
 #[contract]
@@ -102,9 +128,25 @@ pub struct InsurerRegistry;
 
 #[contractimpl]
 impl InsurerRegistry {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     pub fn __constructor(env: Env, admin: Address) {
         ttl_config::extend_instance_ttl(&env);
-        assert!(validate_nonzero_address(&admin).is_ok());
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
     }
@@ -116,7 +158,6 @@ impl InsurerRegistry {
         trusted: bool,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
         let key = DataKey::TrustedIssuer(issuer.clone());
         if trusted {
@@ -152,8 +193,6 @@ impl InsurerRegistry {
         revocation_reference: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
         issuer.require_auth();
         Self::require_trusted_issuer(&env, &issuer)?;
@@ -207,8 +246,6 @@ impl InsurerRegistry {
         revocation_reference: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
         issuer.require_auth();
         Self::require_trusted_issuer(&env, &issuer)?;
@@ -242,10 +279,9 @@ impl InsurerRegistry {
     }
 
     /// Clear a credential revocation so the insurer can be renewed and used again.
-    /// Only the registry admin may reinstate an insurer.
+    /// Only the registry admin may reinstate an insurer, and only a revoked one.
+    /// The prior revocation is preserved in the status history.
     pub fn reinstate_insurer(env: Env, admin: Address, wallet: Address) -> Result<(), Error> {
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
 
         let key = DataKey::Insurer(wallet.clone());
@@ -254,15 +290,60 @@ impl InsurerRegistry {
             .persistent()
             .get(&key)
             .ok_or(Error::InsurerNotFound)?;
+        if insurer.credential.revoked_at.is_none() {
+            return Err(Error::NotRevoked);
+        }
         insurer.credential.revoked_at = None;
         insurer.credential.revocation_reason = None;
         insurer.credential.revoked_by = None;
         env.storage().persistent().set(&key, &insurer);
         ttl_config::extend_critical_ttl(&env, &key);
+        Self::append_status_change(
+            &env,
+            &wallet,
+            StatusChange {
+                revoked: false,
+                reason: None,
+                by: admin.clone(),
+                at: env.ledger().timestamp(),
+            },
+        );
 
         env.events()
             .publish((symbol_short!("cred_rein"), wallet, admin), ());
         Ok(())
+    }
+
+    /// Return the credential status history (revocations and reinstatements),
+    /// oldest first. Holds at most `MAX_STATUS_HISTORY` entries.
+    pub fn get_status_history(env: Env, wallet: Address) -> Result<Vec<StatusChange>, Error> {
+        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
+        let insurer_key = DataKey::Insurer(wallet.clone());
+        if !env.storage().persistent().has(&insurer_key) {
+            return Err(Error::InsurerNotFound);
+        }
+        let key = DataKey::StatusHistory(wallet);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env)))
+    }
+
+    fn append_status_change(env: &Env, wallet: &Address, change: StatusChange) {
+        let key = DataKey::StatusHistory(wallet.clone());
+        let mut history: Vec<StatusChange> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        while history.len() >= MAX_STATUS_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(change);
+        env.storage().persistent().set(&key, &history);
+        ttl_config::extend_critical_ttl(env, &key);
     }
 
     fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
@@ -307,7 +388,6 @@ impl InsurerRegistry {
     /// * `metadata` - Updated metadata information
     pub fn update_insurer(env: Env, wallet: Address, metadata: String) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let key = DataKey::Insurer(wallet.clone());
@@ -341,7 +421,6 @@ impl InsurerRegistry {
         contact_details: String,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let key = DataKey::Insurer(wallet.clone());
@@ -377,7 +456,6 @@ impl InsurerRegistry {
         coverage_policies: String,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let key = DataKey::Insurer(wallet.clone());
@@ -408,7 +486,6 @@ impl InsurerRegistry {
     /// # Returns
     /// The InsurerData for the given wallet address
     pub fn get_insurer(env: Env, wallet: Address) -> Result<InsurerData, Error> {
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         let key = DataKey::Insurer(wallet);
         env.storage()
             .persistent()
@@ -438,7 +515,6 @@ impl InsurerRegistry {
         plans: Vec<CoveragePlan>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         let insurer_key = DataKey::Insurer(insurer_wallet.clone());
@@ -504,7 +580,6 @@ impl InsurerRegistry {
         effective_until: Option<u64>,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         wallet.require_auth();
 
         let insurer_key = DataKey::Insurer(wallet.clone());
@@ -579,8 +654,6 @@ impl InsurerRegistry {
         reviewer_wallet: Address,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&reviewer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         // Verify insurer exists and credential is valid
@@ -630,7 +703,6 @@ impl InsurerRegistry {
         reviewers: Vec<Address>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         if reviewers.len() > 20 {
@@ -700,8 +772,6 @@ impl InsurerRegistry {
         reviewer_wallet: Address,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&insurer_wallet).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&reviewer_wallet).map_err(|_| Error::InvalidAddress)?;
         insurer_wallet.require_auth();
 
         let rm_insurer_key = DataKey::Insurer(insurer_wallet.clone());
@@ -749,7 +819,9 @@ impl InsurerRegistry {
 
     /// Revoke an insurer's credential, recording the reason and revoking authority (#494).
     ///
-    /// Only the registry admin may revoke an insurer credential.
+    /// Only the registry admin may revoke an insurer credential. Revoking an
+    /// already revoked insurer fails with `AlreadyRevoked`, leaving the original
+    /// revocation record unchanged. Each revocation is appended to the status history.
     ///
     /// # Arguments
     /// * `admin`  - Must be the registry admin.
@@ -762,8 +834,6 @@ impl InsurerRegistry {
         reason: Symbol,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| Error::InvalidAddress)?;
         Self::require_admin(&env, &admin)?;
 
         let key = DataKey::Insurer(wallet.clone());
@@ -772,6 +842,9 @@ impl InsurerRegistry {
             .persistent()
             .get(&key)
             .ok_or(Error::InsurerNotFound)?;
+        if insurer.credential.revoked_at.is_some() {
+            return Err(Error::AlreadyRevoked);
+        }
 
         let now = env.ledger().timestamp();
         insurer.credential.revoked_at = Some(now);
@@ -779,6 +852,16 @@ impl InsurerRegistry {
         insurer.credential.revoked_by = Some(admin.clone());
         env.storage().persistent().set(&key, &insurer);
         ttl_config::extend_critical_ttl(&env, &key);
+        Self::append_status_change(
+            &env,
+            &wallet,
+            StatusChange {
+                revoked: true,
+                reason: Some(reason.clone()),
+                by: admin.clone(),
+                at: now,
+            },
+        );
 
         env.events().publish(
             (symbol_short!("cred_rev"), wallet, admin),

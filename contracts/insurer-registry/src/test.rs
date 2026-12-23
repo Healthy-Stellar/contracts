@@ -730,3 +730,122 @@ fn test_only_admin_can_revoke_and_renewal_reactivates_credential() {
     );
     assert!(client.is_insurer_active(&insurer_wallet));
 }
+
+// ── Revocation history (#1322) ───────────────────────────────────────────────
+
+fn has_event_with_topic(env: &Env, topic: Symbol) -> bool {
+    use soroban_sdk::{testutils::Events as _, TryIntoVal};
+    env.events().all().iter().any(|(_contract, topics, _data)| {
+        topics
+            .get(0)
+            .and_then(|t| t.try_into_val(env).ok())
+            .map_or(false, |t: Symbol| t == topic)
+    })
+}
+
+#[test]
+fn test_second_revocation_fails_and_first_record_is_unchanged() {
+    let env = Env::default();
+    let (admin, contract_id) = create_registry(&env);
+    let client = InsurerRegistryClient::new(&env, &contract_id);
+    let insurer_wallet = Address::generate(&env);
+    register_insurer_with_anchor(&env, &client, &admin, &insurer_wallet);
+
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    client.revoke_credential(&admin, &insurer_wallet, &symbol_short!("fraud"));
+    let first = client.get_insurer(&insurer_wallet).credential;
+
+    env.ledger().with_mut(|li| li.timestamp = 2_000);
+    assert_eq!(
+        client.try_revoke_credential(&admin, &insurer_wallet, &symbol_short!("other")),
+        Err(Ok(Error::AlreadyRevoked))
+    );
+
+    let after = client.get_insurer(&insurer_wallet).credential;
+    assert_eq!(after, first);
+    assert_eq!(after.revoked_at, Some(1_000));
+    assert_eq!(after.revocation_reason, Some(symbol_short!("fraud")));
+    assert_eq!(after.revoked_by, Some(admin.clone()));
+    assert_eq!(client.get_status_history(&insurer_wallet).len(), 1);
+}
+
+#[test]
+fn test_reinstating_non_revoked_insurer_fails_and_emits_nothing() {
+    let env = Env::default();
+    let (admin, contract_id) = create_registry(&env);
+    let client = InsurerRegistryClient::new(&env, &contract_id);
+    let insurer_wallet = Address::generate(&env);
+    register_insurer_with_anchor(&env, &client, &admin, &insurer_wallet);
+
+    assert_eq!(
+        client.try_reinstate_insurer(&admin, &insurer_wallet),
+        Err(Ok(Error::NotRevoked))
+    );
+    assert!(!has_event_with_topic(&env, symbol_short!("cred_rein")));
+    assert_eq!(client.get_status_history(&insurer_wallet).len(), 0);
+    assert!(client.is_insurer_active(&insurer_wallet));
+}
+
+#[test]
+fn test_revocation_is_readable_after_reinstatement() {
+    let env = Env::default();
+    let (admin, contract_id) = create_registry(&env);
+    let client = InsurerRegistryClient::new(&env, &contract_id);
+    let insurer_wallet = Address::generate(&env);
+    register_insurer_with_anchor(&env, &client, &admin, &insurer_wallet);
+
+    env.ledger().with_mut(|li| li.timestamp = 1_000);
+    client.revoke_credential(&admin, &insurer_wallet, &symbol_short!("fraud"));
+    env.ledger().with_mut(|li| li.timestamp = 2_000);
+    client.reinstate_insurer(&admin, &insurer_wallet);
+    assert!(has_event_with_topic(&env, symbol_short!("cred_rein")));
+
+    let credential = client.get_insurer(&insurer_wallet).credential;
+    assert_eq!(credential.revoked_at, None);
+
+    let history = client.get_status_history(&insurer_wallet);
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history.get(0).unwrap(),
+        StatusChange {
+            revoked: true,
+            reason: Some(symbol_short!("fraud")),
+            by: admin.clone(),
+            at: 1_000,
+        }
+    );
+    assert_eq!(
+        history.get(1).unwrap(),
+        StatusChange {
+            revoked: false,
+            reason: None,
+            by: admin.clone(),
+            at: 2_000,
+        }
+    );
+
+    // Once reinstated, the insurer can be revoked again and the history grows.
+    client.revoke_credential(&admin, &insurer_wallet, &symbol_short!("lapsed"));
+    assert_eq!(client.get_status_history(&insurer_wallet).len(), 3);
+}
+
+#[test]
+fn test_status_history_is_bounded() {
+    let env = Env::default();
+    let (admin, contract_id) = create_registry(&env);
+    let client = InsurerRegistryClient::new(&env, &contract_id);
+    let insurer_wallet = Address::generate(&env);
+    register_insurer_with_anchor(&env, &client, &admin, &insurer_wallet);
+
+    for i in 0..(MAX_STATUS_HISTORY / 2 + 1) {
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + u64::from(i));
+        client.revoke_credential(&admin, &insurer_wallet, &symbol_short!("fraud"));
+        client.reinstate_insurer(&admin, &insurer_wallet);
+    }
+
+    let history = client.get_status_history(&insurer_wallet);
+    assert_eq!(history.len(), MAX_STATUS_HISTORY);
+    // The oldest pair was dropped; the newest entry is the last reinstatement.
+    assert_eq!(history.get(0).unwrap().at, 1_001);
+    assert_eq!(history.get(MAX_STATUS_HISTORY - 1).unwrap().revoked, false);
+}

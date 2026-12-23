@@ -472,7 +472,7 @@ fn test_deregister_patient_clears_stale_access_grants() {
     client.grant_access(&owner, &auditor);
     assert_eq!(client.get_financial_records(&auditor, &owner, &0, &10).len(), 1);
 
-    client.deregister_patient(&owner, &100);
+    client.deregister_patient(&owner);
 
     client.add_financial_record(
         &owner,
@@ -535,7 +535,7 @@ fn test_multiple_authorized_readers_are_cleared_on_deregistration() {
     assert_eq!(client.get_financial_records(&auditor1, &owner, &0, &10).len(), 1);
     assert_eq!(client.get_financial_records(&auditor2, &owner, &0, &10).len(), 1);
 
-    client.deregister_patient(&owner, &100);
+    client.deregister_patient(&owner);
     client.add_financial_record(
         &owner,
         &RecordType::Invoice,

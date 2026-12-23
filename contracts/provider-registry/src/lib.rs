@@ -16,8 +16,8 @@
 //! ## HIPAA Compliance
 //!
 //! **Access Control Safeguards:** Admin-only provider registration. Provider authentication for
-//! profile updates. Credential verification required before network participation. Address nonzero
-//! validation prevents invalid entries. Specialization enumeration restricts valid provider types.
+//! profile updates. Credential verification required before network participation.
+//! Specialization enumeration restricts valid provider types.
 //!
 //! **Audit Controls:** Provider registration events logged with credential type. Credential
 //! updates tracked with new specialization. Network participation events recorded. Provider
@@ -27,11 +27,9 @@
 //! information persisted with expiration dates. Specialization information maintained for service
 //! validation. Deactivated providers retain historical data without deletion.
 //!
-//! **Encryption/Integrity:** Provider addresses validated via nonzero checks. Address immutable
-//! once registered. Specialization enum validates allowed provider types. Credential metadata
-//! stored encrypted in persistent state. Registry lookup validates provider identity.
+//! **Encryption/Integrity:** Provider address immutable once registered. Specialization enum
+//! validates allowed provider types. Credential metadata stored encrypted in persistent state. Registry lookup validates provider identity.
 
-use shared::privacy::validate_nonzero_address;
 use soroban_sdk::{
     contract, contractimpl, contracttype, contracterror, symbol_short, Address, BytesN, Env,
     IntoVal, String, Val, Vec,
@@ -56,6 +54,9 @@ pub enum Error {
     NotAProvider       = 4,
     RecordNotFound     = 5,
     BatchTooLarge      = 6,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress     = 7,
     RotationPending    = 8,
     NoRotationPending  = 9,
@@ -89,6 +90,9 @@ pub enum BatchEntryStatus {
     Success       = 1,
     /// Entry skipped because the address is already registered.
     AlreadyExists = 2,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 6,
     /// Entry skipped because `expires_at` is not in the future.
     CredentialExpired = 7,
@@ -147,10 +151,26 @@ pub struct ProviderRegistry;
 
 #[contractimpl]
 impl ProviderRegistry {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().persistent().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().persistent().get(&DataKey::Admin), &admin)
+    }
+
     /// Runs atomically at deployment, so no one can front-run it to become admin
     /// of the root of trust for `is_provider`.
     pub fn __constructor(env: Env, admin: Address) {
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
         env.storage().persistent().set(&DataKey::Admin, &admin);
         ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().set(&DataKey::Initialized, &true);
@@ -168,8 +188,6 @@ impl ProviderRegistry {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&authority).map_err(|_| Error::InvalidAddress)?;
         Self::assert_admin(&env, &admin)?;
         let key = DataKey::TrustedAuthority(authority.clone());
         if trusted {
@@ -199,8 +217,6 @@ impl ProviderRegistry {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&caller).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         caller.require_auth();
         Self::assert_admin_or_trusted(&env, &caller)?;
 
@@ -230,8 +246,6 @@ impl ProviderRegistry {
         doctor_registry: Address,
     ) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&doctor_registry).map_err(|_| Error::InvalidAddress)?;
         Self::assert_admin(&env, &admin)?;
         env.storage()
             .persistent()
@@ -309,9 +323,6 @@ impl ProviderRegistry {
         revocation_reference: BytesN<32>,
     ) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&issuer).map_err(|_| Error::InvalidAddress)?;
         Self::assert_admin(&env, &admin)?;
         if expires_at <= env.ledger().timestamp() {
             return Err(Error::CredentialExpired);
@@ -361,13 +372,6 @@ impl ProviderRegistry {
         let mut results: Vec<BatchEntryStatus> = Vec::new(&env);
 
         for entry in entries.iter() {
-            if validate_nonzero_address(&entry.provider).is_err()
-                || validate_nonzero_address(&entry.issuer).is_err()
-            {
-                results.push_back(BatchEntryStatus::InvalidAddress);
-                continue;
-            }
-
             if entry.expires_at <= env.ledger().timestamp() {
                 results.push_back(BatchEntryStatus::CredentialExpired);
                 continue;
@@ -403,8 +407,6 @@ impl ProviderRegistry {
 
     pub fn revoke_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         Self::assert_admin(&env, &admin)?;
         let key = DataKey::Provider(provider.clone());
         let mut profile: ProviderProfile = env
@@ -427,8 +429,6 @@ impl ProviderRegistry {
     /// of an existing address, and emits its own event for audit-trail clarity.
     pub fn reactivate_provider(env: Env, admin: Address, provider: Address) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&admin).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
         Self::assert_admin(&env, &admin)?;
         let key = DataKey::Provider(provider.clone());
         let mut profile: ProviderProfile = env
@@ -460,8 +460,6 @@ impl ProviderRegistry {
         affiliated: bool,
     ) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
-        validate_nonzero_address(&provider).map_err(|_| Error::InvalidAddress)?;
-        validate_nonzero_address(&hospital).map_err(|_| Error::InvalidAddress)?;
         Self::assert_admin(&env, &admin)?;
         if affiliated && !Self::is_provider_active(&env, &provider) {
             return Err(Error::NotAProvider);

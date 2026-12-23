@@ -22,11 +22,12 @@
 //! audit queries. Temporal data archived with timestamps.
 //!
 //! **Encryption/Integrity:** Privacy policy metadata enforces encryption per record type.
-//! Encrypted envelope references with content hashing. Address validation via nonzero checks.
+//! Encrypted envelope references with content hashing.
 //! Incident correlation IDs enable secure cross-contract audit trails. Cryptographic hashing
 //! for integrity verification.
 
 pub mod access_grant;
+pub mod admin;
 pub mod actor_verification;
 pub mod cid;
 pub mod counters;
