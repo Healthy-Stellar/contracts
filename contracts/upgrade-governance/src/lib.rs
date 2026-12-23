@@ -8,8 +8,9 @@
 //! ## HIPAA Compliance
 //!
 //! **Access Control Safeguards:** Governance token holders vote on upgrades. Upgrade execution
-//! restricted to admin. Emergency halt authority for critical security issues. Voting window
-//! enforces minimum deliberation time (7 days). Quorum requirements prevent unilateral control.
+//! restricted to admin. Emergency halt authority for critical security issues. Proposals have
+//! seven days to reach approval; standard approved proposals then have a 24-hour timelock and
+//! seven days to execute. Quorum requirements prevent unilateral control.
 //!
 //! **Audit Controls:** Upgrade proposal events logged with description and target version.
 //! Voting events tracked with voter identity and choice. Upgrade execution events recorded with
@@ -20,8 +21,9 @@
 //! Emergency halt events preserved. Previous code versions maintained for verification.
 //!
 //! **Encryption/Integrity:** Code hash verification via SHA256. Upgrade content immutable once
-//! proposed. Voting window enforced mathematically (7 days = 604,800 seconds). Emergency halt
-//! prevents unauthorized execution. Upgrade status enumeration prevents invalid states.
+//! proposed. Voting and execution windows are enforced mathematically (each 7 days =
+//! 604,800 seconds). Emergency halt prevents unauthorized execution. Upgrade status enumeration
+//! prevents invalid states.
 
 use soroban_sdk::{
     contract, contractevent, contracterror, contractimpl, contracttype, symbol_short, Address,
@@ -33,6 +35,8 @@ mod test;
 pub const VOTING_WINDOW: u64 = 7 * 24 * 60 * 60;
 /// Mandatory delay between threshold approval and execution (24 h).
 pub const TIMELOCK_DELAY: u64 = 24 * 60 * 60;
+/// Time allowed to execute an approved proposal after its timelock has elapsed.
+pub const EXECUTION_WINDOW: u64 = 7 * 24 * 60 * 60;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -253,6 +257,21 @@ impl UpgradeGovernance {
             .set(&DataKey::NextId, &(proposal_id + 1));
 
         let domain_tag = Self::compute_domain_tag(&env, proposal_id);
+
+        let mut votes: Vec<Address> = Vec::new(&env);
+        votes.push_back(proposer.clone());
+
+        let threshold: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Threshold)
+            .ok_or(Error::NotInitialized)?;
+        let (status, approved_at) = if votes.len() >= threshold {
+            (ProposalStatus::Approved, env.ledger().timestamp())
+        } else {
+            (ProposalStatus::Active, 0)
+        };
+
         let proposal = UpgradeProposal {
             new_wasm_hash,
             release_metadata,
@@ -260,8 +279,8 @@ impl UpgradeGovernance {
             proposer: proposer.clone(),
             votes: Vec::new(&env),
             proposed_at: env.ledger().timestamp(),
-            approved_at: 0,
-            status: ProposalStatus::Active,
+            approved_at,
+            status,
             domain_tag,
             min_compatible_schema,
             is_emergency: false,
@@ -349,11 +368,7 @@ impl UpgradeGovernance {
         Ok(proposal_id)
     }
 
-    /// Execute an approved upgrade. For self-upgrade proposals (`target == None`)
-    /// the governance contract replaces its own WASM. For target proposals the
-    /// governance contract invokes `target.upgrade(new_wasm_hash)` and authorizes
-    /// as the governance contract.
-    pub fn execute_upgrade(env: Env, proposal_id: u64) -> Result<(), Error> {
+    pub fn execute_upgrade(env: Env, caller: Address, proposal_id: u64) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
         let mut proposal: UpgradeProposal = env
@@ -365,8 +380,15 @@ impl UpgradeGovernance {
         if proposal.status == ProposalStatus::Executed {
             return Err(Error::AlreadyExecuted);
         }
-        if proposal.status == ProposalStatus::Cancelled {
-            return Err(Error::Cancelled);
+
+        let execution_deadline = proposal.approved_at
+            + if proposal.is_emergency {
+                EXECUTION_WINDOW
+            } else {
+                TIMELOCK_DELAY + EXECUTION_WINDOW
+            };
+        if env.ledger().timestamp() > execution_deadline {
+            return Err(Error::Expired);
         }
         if proposal.status != ProposalStatus::Approved {
             return Err(Error::ThresholdNotMet);

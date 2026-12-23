@@ -62,7 +62,7 @@ The system is organised as a Cargo workspace. Each contract lives in its own cra
 | `contracts/rehabilitation-services` | Rehabilitation program tracking |
 | `contracts/telemedicine` | Telemedicine session management |
 | `contracts/upgrade-governance` | Contract upgrade governance |
-| `contracts/zk-eligibility-verifier` | Zero-knowledge eligibility verification |
+| `contracts/zk-eligibility-verifier` | Eligibility verifier interface (ZK verification not yet implemented; see `MAINNET_READINESS.md`) |
 
 ## Architecture Decision Records
 
@@ -228,12 +228,14 @@ Current testnet contract IDs are recorded in `deployments/testnet.json`:
 
 ```json
 {
-  "_network": "testnet",
-  "_status": "COMPLETE",
-  "provider-registry": "CXXXXXX...",
-  "patient-registry": "CXXXXXX...",
-  "referral": "CXXXXXX...",
-  "lab-management": "CXXXXXX..."
+  "network": "testnet",
+  "deployed_at": "2026-01-01T00:00:00Z",
+  "git_sha": "abc1234",
+  "status": "complete",
+  "contracts": {
+    "provider-registry": { "contract_id": "CXXXXXX...", "wasm_hash": "...", "git_sha": "abc1234" },
+    "patient-registry": { "contract_id": "CXXXXXX...", "wasm_hash": "...", "git_sha": "abc1234" }
+  }
 }
 ```
 

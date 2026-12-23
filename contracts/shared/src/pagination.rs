@@ -10,7 +10,8 @@ pub const MAX_PAGE_SIZE: u32 = 20;
 pub struct PageResult {
     /// Items on the requested page (length ≤ MAX_PAGE_SIZE).
     pub ids: Vec<soroban_sdk::Val>,
-    /// Whether there are more pages/items.
+    /// Whether a later page holds at least one item. False on the last
+    /// non-empty page and on any page beyond the end.
     pub has_more: bool,
 }
 
@@ -87,8 +88,22 @@ where
         .get(&page_key)
         .unwrap_or(Vec::new(env));
 
-    let is_last = page >= head && (ids.len() as u32) < MAX_PAGE_SIZE;
-    let has_more = !is_last;
+    // `push_paged` advances `head` as soon as a page fills, so page `head`
+    // may not exist yet (e.g. exactly MAX_PAGE_SIZE items). There are more
+    // items after `page` only if a later full page exists, or the next page
+    // is the head page and already holds items.
+    let has_more = match page.checked_add(1) {
+        Some(next) if next < head => true,
+        Some(next) if next == head => {
+            let next_ids: Vec<soroban_sdk::Val> = env
+                .storage()
+                .persistent()
+                .get(&page_key_fn(next))
+                .unwrap_or(Vec::new(env));
+            !next_ids.is_empty()
+        }
+        _ => false,
+    };
 
     PageResult {
         ids,

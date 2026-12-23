@@ -1284,3 +1284,152 @@ fn running_job_failure_requires_executor_and_retains_admission_charge() {
     assert_eq!(client.try_fail_report(&job, &message, &admin), Err(Ok(Error::JobNotFound)));
     assert_eq!(request(), Err(Ok(Error::RequesterThrottled)));
 }
+
+// ========================
+// Accounting period for system-wide budgets (#1317)
+// ========================
+
+#[test]
+fn test_exhausted_budget_accepts_jobs_again_in_next_period() {
+    let (env, client, admin) = setup_with_admin();
+    env.ledger().set_timestamp(1_700_000_000);
+
+    // Budget: 1_000 CPU; throttle at 100% so only the budget check applies.
+    client.set_resource_limits(&admin, &1_000, &1_000_000, &5, &100);
+
+    let job1 = client.request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_a"),
+        &JobPriority::Normal,
+        &1_000,
+        &10,
+        &DegradationPolicy::Fail,
+    ).job_id;
+    assert_eq!(client.execute_next_report(&admin), Some(job1));
+    client.complete_report(&admin, &job1, &1_000, &10, &0);
+
+    // The budget is used up: a queued job cannot start in this period.
+    let job2 = client.request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_b"),
+        &JobPriority::Normal,
+        &100,
+        &10,
+        &DegradationPolicy::Fail,
+    ).job_id;
+    assert_eq!(client.execute_next_report(&admin), None);
+
+    // Still exhausted one second before the period ends.
+    env.ledger().set_timestamp(
+        1_700_000_000 + shared::resource_management::DEFAULT_PERIOD_LENGTH - 1,
+    );
+    assert_eq!(client.execute_next_report(&admin), None);
+
+    // A new period begins: the totals reset and the job is accepted.
+    env.ledger().set_timestamp(1_700_000_000 + shared::resource_management::DEFAULT_PERIOD_LENGTH);
+    assert_eq!(client.execute_next_report(&admin), Some(job2));
+    client.complete_report(&admin, &job2, &100, &10, &0);
+
+    env.as_contract(&client.address, || {
+        assert_eq!(shared::resource_management::get_period_usage(&env), (100, 10));
+    });
+}
+
+#[test]
+fn test_usage_within_period_still_throttles() {
+    let (env, client, admin) = setup_with_admin();
+    env.ledger().set_timestamp(1_700_000_000);
+
+    // Budget: 1_000 CPU, throttle at 80%.
+    client.set_resource_limits(&admin, &1_000, &1_000_000, &5, &80);
+
+    let job = client.request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_a"),
+        &JobPriority::Normal,
+        &900,
+        &10,
+        &DegradationPolicy::Fail,
+    ).job_id;
+    client.execute_next_report(&admin);
+    client.complete_report(&admin, &job, &900, &10, &0);
+
+    // 900 / 1_000 = 90% > 80% → throttled for the rest of the period.
+    let request = || client.try_request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_b"),
+        &JobPriority::Normal,
+        &10,
+        &10,
+        &DegradationPolicy::Fail,
+    );
+    assert_eq!(request(), Err(Ok(Error::JobThrottled)));
+
+    env.ledger().set_timestamp(1_700_000_000 + 3_600);
+    assert_eq!(request(), Err(Ok(Error::JobThrottled)));
+
+    // Next period: no longer throttled.
+    env.ledger().set_timestamp(1_700_000_000 + shared::resource_management::DEFAULT_PERIOD_LENGTH);
+    assert!(request().is_ok());
+}
+
+#[test]
+fn test_admin_reset_resource_usage_clears_totals() {
+    let (env, client, admin) = setup_with_admin();
+    env.ledger().set_timestamp(1_700_000_000);
+    client.set_resource_limits(&admin, &1_000, &1_000_000, &5, &80);
+
+    let job = client.request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_a"),
+        &JobPriority::Normal,
+        &900,
+        &10,
+        &DegradationPolicy::Fail,
+    ).job_id;
+    client.execute_next_report(&admin);
+    client.complete_report(&admin, &job, &900, &10, &0);
+
+    let stranger = Address::generate(&env);
+    assert_eq!(client.try_reset_resource_usage(&stranger), Err(Ok(Error::Unauthorized)));
+
+    client.reset_resource_usage(&admin);
+    env.as_contract(&client.address, || {
+        assert_eq!(shared::resource_management::get_period_usage(&env), (0, 0));
+    });
+
+    let accepted = client.try_request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_b"),
+        &JobPriority::Normal,
+        &10,
+        &10,
+        &DegradationPolicy::Fail,
+    );
+    assert!(accepted.is_ok());
+}
+
+#[test]
+fn test_set_resource_period_shortens_period() {
+    let (env, client, admin) = setup_with_admin();
+    env.ledger().set_timestamp(1_700_000_000);
+    client.set_resource_limits(&admin, &1_000, &1_000_000, &5, &80);
+    assert_eq!(client.try_set_resource_period(&admin, &0), Err(Ok(Error::InvalidValue)));
+    client.set_resource_period(&admin, &60);
+
+    let job = client.request_report(
+        &Address::generate(&env),
+        &String::from_str(&env, "report_a"),
+        &JobPriority::Normal,
+        &900,
+        &10,
+        &DegradationPolicy::Fail,
+    ).job_id;
+    client.execute_next_report(&admin);
+    client.complete_report(&admin, &job, &900, &10, &0);
+
+    env.ledger().set_timestamp(1_700_000_060);
+    env.as_contract(&client.address, || {
+        assert_eq!(shared::resource_management::get_period_usage(&env), (0, 0));
+    });
+}

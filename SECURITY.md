@@ -85,13 +85,13 @@ This manifest enables users and auditors to independently verify that the on-cha
 
 ### Verifying a deployment
 
-Use the verification script to rebuild all contracts from source and compare their WASM hashes against the published manifest:
+Use the verification script to fetch the deployed code from the network, rebuild all contracts from source, and compare both against the published manifest:
 
 ```bash
 ./scripts/verify-deployment.sh --manifest deployments/mainnet.json
 ```
 
-The script rebuilds the workspace, computes SHA-256 hashes of the WASM artifacts, and reports pass/fail for each contract. If any hashes mismatch, the verification fails.
+For each contract the script prints three SHA-256 hashes: the code fetched on-chain for its `contract_id` (`stellar contract fetch`), the `wasm_hash` in the manifest, and a local rebuild using the same target (`wasm32-unknown-unknown`) and optimization setting as `deploy_all.sh`. A contract passes only when all three match; any mismatch fails the verification.
 
 ### Manifest integrity
 

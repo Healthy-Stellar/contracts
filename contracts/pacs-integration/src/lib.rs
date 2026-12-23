@@ -80,6 +80,23 @@ pub struct PacsContract;
 
 #[contractimpl]
 impl PacsContract {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     /// One-time setup: stores the admin and the provider-registry contract used
     /// to verify ordering providers.
     pub fn initialize(env: Env, admin: Address, provider_registry: Address) -> Result<(), Error> {
@@ -403,9 +420,6 @@ impl PacsContract {
             return Err(Error::InvalidInput);
         }
 
-        let logs = load_view_logs(&env, study_id);
-        let previous_entry_hash = logs.last().map(|entry| entry.entry_hash);
-
         if let Some(previous_ts) = load_viewer_last_view_timestamp(&env, study_id, &viewer_id) {
             if view_timestamp <= previous_ts {
                 return Err(Error::NonMonotonicViewTimestamp);
@@ -433,7 +447,7 @@ impl PacsContract {
             entry_hash,
         };
 
-        save_view_logs(&env, study_id, &logs, &record);
+        append_view_log(&env, study_id, &record);
 
         env.events()
             .publish((symbol_short!("view"), study_id), viewer_id);
@@ -473,5 +487,4 @@ impl PacsContract {
 
         Ok(())
     }
-    String::from_bytes(env, &buf)
 }
