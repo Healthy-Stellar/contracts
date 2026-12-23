@@ -2786,12 +2786,13 @@ impl MedicalRegistry {
     ///
     /// The authorized recipient must authenticate. The token is validated for expiry
     /// and remaining uses; uses_remaining is decremented on success and the
-    /// token is removed when it reaches zero.
+    /// token is removed when it reaches zero. Returns `Ok(None)` when the link has
+    /// expired or been exhausted (the link is removed in that case).
     pub fn use_share_link(
         env: Env,
         caller: Address,
         token: BytesN<32>,
-    ) -> Result<MedicalRecord, ContractError> {
+    ) -> Result<Option<MedicalRecord>, ContractError> {
         ttl_config::extend_instance_ttl(&env);
         caller.require_auth();
 
@@ -2809,13 +2810,13 @@ impl MedicalRegistry {
         // Check expiry.
         if env.ledger().timestamp() >= link.expires_at {
             env.storage().persistent().remove(&link_key);
-            return Err(ContractError::InvalidToken);
+            return Ok(None);
         }
 
         // Check uses.
         if link.uses_remaining == 0 {
             env.storage().persistent().remove(&link_key);
-            return Err(ContractError::InvalidToken);
+            return Ok(None);
         }
 
         // Check if record was soft-deleted.
@@ -2860,7 +2861,7 @@ impl MedicalRegistry {
             (link.patient, link.record_id, link.uses_remaining),
         );
 
-        Ok(record)
+        Ok(Some(record))
     }
 
     /// Revoke a share link token before it expires or is exhausted.
@@ -2939,7 +2940,14 @@ impl MedicalRegistry {
         if env.ledger().timestamp() > ticket.expires_at {
             return false;
         }
-
+        let key = DataKey::ExportTicketRecord(ticket.nonce.clone());
+        let mut record: StoredExportTicket = match env.storage().persistent().get(&key) {
+            Some(r) => r,
+            None => return false,
+        };
+        if record.used {
+            return false;
+        }
         record.used = true;
         env.storage().persistent().set(&key, &record);
         true

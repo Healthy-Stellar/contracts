@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### care-plan — encrypted clinical content after creation (#1239)
+
+#### Changed
+- **BREAKING:** Schema version bumped to `2` (`SCHEMA_VERSION`, exposed via `get_schema_version`).
+  Clinical free text is no longer stored as plaintext `String`s in ledger state; it is stored as
+  `EncryptedEnvelopeRef` and validated with `validate_encrypted_ref`. Malformed refs are rejected
+  with `InvalidEncryptedRef`.
+  - `CareGoal`: `description`, `target_value`, `outcome_notes` → `EncryptedEnvelopeRef` (`Option` where optional).
+  - `ProgressEntry`: `current_value`, `progress_note` → `EncryptedEnvelopeRef`.
+  - `Intervention`: `description`, `frequency` → `EncryptedEnvelopeRef`.
+  - `Barrier`: `description`, `resolution` → `EncryptedEnvelopeRef` (`resolution` optional).
+  - `CareReview`: `plan_modifications` → `Vec<EncryptedEnvelopeRef>`.
+  - `CareTeamMember`: `responsibilities` → `Vec<EncryptedEnvelopeRef>`.
+- Affected entry points: `add_care_goal`, `add_intervention`, `record_goal_progress`,
+  `mark_goal_achieved`, `add_barrier`, `resolve_barrier`, `conduct_care_plan_review`,
+  `assign_care_team_member`.
+- Coded fields (`intervention_type`, `barrier_type`, `priority`, `plan_type`, `role`) remain in the clear.
+
+#### Migration
+- v1 plan state holding plaintext strings cannot be read by v2 types. Re-encrypt and re-create
+  affected goals, interventions, barriers and team assignments under v2 before cutover, or
+  deploy a fresh contract instance. No in-place migration entry point is provided.
+
 ### workspace — `initialize` replaced by `__constructor` (#949)
 
 #### Changed
@@ -72,6 +95,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 - All allergy and access-control persistent keys use `extend_critical_ttl` helpers from `ttl-config`.
+
+### referral
+
+#### Added
+- `get_referral(caller, referral_id)` returns the stored `Referral`; requires `caller.require_auth()` and is restricted to the patient, the referring provider or the receiving provider (#1210).
+- `get_referrals_for_provider(caller, page, page_size)` and `get_referrals_for_patient(patient, page, page_size)` expose bounded, paged per-party referral indexes written in `create_referral`, with TTL extension on the index pages (#1210).
+- `consultation_summary_hash` is now stored on the `Referral` so the consult outcome is part of contract state rather than only an event (#1211).
+
+#### Changed
+- **BREAKING:** Free-text clinical content is no longer accepted or emitted in plaintext. `create_referral` takes `requested_services_hash`, `decline_referral` takes `decline_reason_hash`, `update_referral_status` takes `status_note_hash`, `complete_referral` takes `recommendations_hash`, and `request_care_summary` takes `information_needed_hash` (all `BytesN<32>`), matching the existing `reason_hash` (#1212).
+- **BREAKING:** Referral events are emitted through `shared::events::emit_redacted*` with a per-contract patient pseudonym; event payloads contain only hashes and ids (#1212).
+- `complete_referral` now validates the transition with `is_valid_status_transition`, so an already-`Completed` referral cannot be completed again and `completed_at` is no longer overwritten (#1211).
+- `complete_referral`, `update_referral_status`, `share_care_summary` and `request_care_summary` extend the instance TTL via `ttl_config::extend_instance_ttl` (#1211).
 
 ## [2026-03-01]
 

@@ -12,7 +12,9 @@
 
 pub mod interface;
 
-use soroban_sdk::{contract, contractclient, contracterror, contractimpl, contracttype, Address, Env};
+use soroban_sdk::{
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address, Env,
+};
 
 pub use interface::{
     verify_eligibility_proof, PlaceholderZkProofVerifier, PublicInputs, RUST_INTERFACE_VERSION,
@@ -22,6 +24,10 @@ pub use interface::{
 /// Number of public inputs the eligibility circuit expects, in order:
 /// `[subject_hash, nullifier, contract_address_hash, network_passphrase_hash]`.
 pub const PUBLIC_INPUT_COUNT: u32 = 4;
+
+/// Minimum delay between proposing a new zk-eligibility oracle and applying it.
+/// 48 hours, in seconds.
+pub const ORACLE_CHANGE_DELAY: u64 = 48 * 60 * 60;
 
 /// Minimal client for the `zk-eligibility` contract.
 ///
@@ -56,6 +62,9 @@ pub trait ZkEligibilityInterface {
 pub enum DataKey {
     Admin,
     ZkEligibilityContract,
+    PendingZkEligibilityContract,
+    PendingZkEligibilityActivation,
+    PendingAdmin,
 }
 
 #[contracterror]
@@ -64,6 +73,10 @@ pub enum DataKey {
 pub enum Error {
     NotInitialized = 2,
     Unauthorized = 3,
+    NoPendingChange = 4,
+    DelayNotElapsed = 5,
+    InvalidTarget = 6,
+    NoPendingAdmin = 7,
 }
 
 #[contract]
@@ -97,9 +110,11 @@ impl ZkEligibilityVerifier {
     ) {
         ttl_config::extend_instance_ttl(&env);
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage()
             .persistent()
             .set(&DataKey::ZkEligibilityContract, &zk_eligibility_contract);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
     }
 
     /// Submit a proof for `subject`, forwarding the circuit public inputs
@@ -120,7 +135,10 @@ impl ZkEligibilityVerifier {
             .persistent()
             .get(&DataKey::ZkEligibilityContract)
         {
-            Some(addr) => addr,
+            Some(addr) => {
+                ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
+                addr
+            }
             None => return false, // Not initialized; cannot verify
         };
         // Fail closed: any error from the target (missing, archived, trapping,
@@ -140,7 +158,10 @@ impl ZkEligibilityVerifier {
             .persistent()
             .get(&DataKey::ZkEligibilityContract)
         {
-            Some(addr) => addr,
+            Some(addr) => {
+                ttl_config::extend_critical_ttl(&env, &DataKey::ZkEligibilityContract);
+                addr
+            }
             None => return false, // Not initialized; cannot verify
         };
         // Fail closed: a missing, archived, trapping or interface-incompatible
@@ -152,13 +173,137 @@ impl ZkEligibilityVerifier {
         }
     }
 
-    /// Update the zk-eligibility contract address. Admin only.
-    /// Used when the underlying verifier contract is redeployed.
-    pub fn set_zk_eligibility_contract(
+    /// Propose a new zk-eligibility contract address. Admin only.
+    ///
+    /// The change does not take effect immediately: it is recorded together with
+    /// an activation timestamp (`now + ORACLE_CHANGE_DELAY`) and must be applied
+    /// via `apply_zk_eligibility_contract` once the delay has elapsed.
+    pub fn propose_zk_eligibility_contract(
         env: Env,
         admin: Address,
         zk_eligibility_contract: Address,
     ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        let old: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ZkEligibilityContract)
+            .ok_or(Error::NotInitialized)?;
+        let activation = env.ledger().timestamp() + ORACLE_CHANGE_DELAY;
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingZkEligibilityContract, &zk_eligibility_contract);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingZkEligibilityActivation, &activation);
+        env.events().publish(
+            (symbol_short!("zkv"), symbol_short!("oracle_proposed")),
+            (old, zk_eligibility_contract, activation),
+        );
+        Ok(())
+    }
+
+    /// Apply a previously proposed zk-eligibility contract address. Admin only.
+    ///
+    /// Rejects the change if no proposal exists, if the delay has not elapsed,
+    /// or if the target does not answer `is_eligible` with a `bool`.
+    pub fn apply_zk_eligibility_contract(env: Env, admin: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        let pending: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingZkEligibilityContract)
+            .ok_or(Error::NoPendingChange)?;
+        let activation: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingZkEligibilityActivation)
+            .ok_or(Error::NoPendingChange)?;
+        if env.ledger().timestamp() < activation {
+            return Err(Error::DelayNotElapsed);
+        }
+        // Probe the target with a fixed address; reject if the call traps or
+        // does not return a bool (e.g. a wallet or unrelated contract).
+        let probe = env.current_contract_address();
+        let client = ZkEligibilityClient::new(&env, &pending);
+        match client.try_is_eligible(&probe) {
+            Ok(Ok(_)) => {}
+            _ => return Err(Error::InvalidTarget),
+        }
+        let old: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ZkEligibilityContract)
+            .ok_or(Error::NotInitialized)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::ZkEligibilityContract, &pending);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingZkEligibilityContract);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingZkEligibilityActivation);
+        env.events().publish(
+            (symbol_short!("zkv"), symbol_short!("oracle_set")),
+            (old, pending),
+        );
+        Ok(())
+    }
+
+    /// Cancel a pending zk-eligibility contract change. Admin only.
+    pub fn cancel_zk_eligibility_contract_change(env: Env, admin: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::PendingZkEligibilityContract)
+        {
+            return Err(Error::NoPendingChange);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingZkEligibilityContract);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingZkEligibilityActivation);
+        env.events().publish(
+            (symbol_short!("zkv"), symbol_short!("oracle_cancelled")),
+            (),
+        );
+        Ok(())
+    }
+
+    /// Propose a new admin. Admin only. The new admin must call `accept_admin`.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         admin.require_auth();
         let stored_admin: Address = env
@@ -171,7 +316,60 @@ impl ZkEligibilityVerifier {
         }
         env.storage()
             .persistent()
-            .set(&DataKey::ZkEligibilityContract, &zk_eligibility_contract);
+            .set(&DataKey::PendingAdmin, &new_admin);
+        env.events().publish(
+            (symbol_short!("zkv"), symbol_short!("admin_proposed")),
+            (stored_admin, new_admin),
+        );
+        Ok(())
+    }
+
+    /// Accept a pending admin proposal. Must be called by the proposed admin.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        new_admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NoPendingAdmin)?;
+        if new_admin != pending {
+            return Err(Error::Unauthorized);
+        }
+        let old: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        env.storage().persistent().remove(&DataKey::PendingAdmin);
+        env.events().publish(
+            (symbol_short!("zkv"), symbol_short!("admin_set")),
+            (old, new_admin),
+        );
+        Ok(())
+    }
+
+    /// Cancel a pending admin proposal. Admin only.
+    pub fn cancel_admin_proposal(env: Env, admin: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        if !env.storage().persistent().has(&DataKey::PendingAdmin) {
+            return Err(Error::NoPendingAdmin);
+        }
+        env.storage().persistent().remove(&DataKey::PendingAdmin);
+        env.events().publish(
+            (symbol_short!("zkv"), symbol_short!("admin_cancelled")),
+            (),
+        );
         Ok(())
     }
 }

@@ -312,9 +312,9 @@ impl MaternalChildHealthContract {
             outcome: None,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Pregnancy(pregnancy_id), &record);
+        let key = DataKey::Pregnancy(pregnancy_id);
+        env.storage().persistent().set(&key, &record);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(pregnancy_id)
     }
@@ -351,14 +351,14 @@ impl MaternalChildHealthContract {
             visit_notes_hash,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::PrenatalVisit(visit_id), &visit);
+        let visit_key = DataKey::PrenatalVisit(visit_id);
+        env.storage().persistent().set(&visit_key, &visit);
+        ttl_config::extend_critical_ttl(&env, &visit_key);
 
         pregnancy.prenatal_visits.push_back(visit_id);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Pregnancy(pregnancy_id), &pregnancy);
+        let pregnancy_key = DataKey::Pregnancy(pregnancy_id);
+        env.storage().persistent().set(&pregnancy_key, &pregnancy);
+        ttl_config::extend_critical_ttl(&env, &pregnancy_key);
 
         Ok(())
     }
@@ -385,9 +385,9 @@ impl MaternalChildHealthContract {
             abnormal,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::PrenatalScreening(screening_id), &screening);
+        let key = DataKey::PrenatalScreening(screening_id);
+        env.storage().persistent().set(&key, &screening);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(())
     }
@@ -422,9 +422,9 @@ impl MaternalChildHealthContract {
             findings_hash,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Ultrasound(ultrasound_id), &ultrasound);
+        let key = DataKey::Ultrasound(ultrasound_id);
+        env.storage().persistent().set(&key, &ultrasound);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(())
     }
@@ -457,9 +457,9 @@ impl MaternalChildHealthContract {
             cervical_effacement,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Labor(labor_id), &labor);
+        let key = DataKey::Labor(labor_id);
+        env.storage().persistent().set(&key, &labor);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(labor_id)
     }
@@ -505,14 +505,14 @@ impl MaternalChildHealthContract {
             mother_outcome: symbol_short!("stable"),
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Delivery(delivery_id), &delivery);
+        let delivery_key = DataKey::Delivery(delivery_id);
+        env.storage().persistent().set(&delivery_key, &delivery);
+        ttl_config::extend_critical_ttl(&env, &delivery_key);
 
         pregnancy.outcome = Some(symbol_short!("delivrd"));
-        env.storage()
-            .persistent()
-            .set(&DataKey::Pregnancy(labor.pregnancy_id), &pregnancy);
+        let pregnancy_key = DataKey::Pregnancy(labor.pregnancy_id);
+        env.storage().persistent().set(&pregnancy_key, &pregnancy);
+        ttl_config::extend_critical_ttl(&env, &pregnancy_key);
 
         Ok(delivery_id)
     }
@@ -569,19 +569,20 @@ impl MaternalChildHealthContract {
             gestational_age_weeks,
         };
 
+        let newborn_key = DataKey::Newborn(newborn_id.clone());
+        env.storage().persistent().set(&newborn_key, &record);
+        ttl_config::extend_critical_ttl(&env, &newborn_key);
+
+        let guardians_key = DataKey::Guardians(newborn_id.clone());
         env.storage()
             .persistent()
-            .set(&DataKey::Newborn(newborn_id.clone()), &record);
-
-        env.storage().persistent().set(
-            &DataKey::Guardians(newborn_id.clone()),
-            &vec![&env, mother],
-        );
+            .set(&guardians_key, &vec![&env, mother]);
+        ttl_config::extend_operational_ttl(&env, &guardians_key);
 
         delivery.newborn_ids.push_back(newborn_id.clone());
-        env.storage()
-            .persistent()
-            .set(&DataKey::Delivery(delivery_id), &delivery);
+        let delivery_key = DataKey::Delivery(delivery_id);
+        env.storage().persistent().set(&delivery_key, &delivery);
+        ttl_config::extend_critical_ttl(&env, &delivery_key);
 
         Ok(newborn_id)
     }
@@ -624,9 +625,9 @@ impl MaternalChildHealthContract {
             requires_followup,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::NewbornScreening(screening_id), &screening);
+        let key = DataKey::NewbornScreening(screening_id);
+        env.storage().persistent().set(&key, &screening);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(())
     }
@@ -675,12 +676,12 @@ impl MaternalChildHealthContract {
             measurements,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Growth(growth_id), &growth);
-        env.storage()
-            .persistent()
-            .set(&DataKey::GrowthByAge(patient_id, age_months), &growth_id);
+        let growth_key = DataKey::Growth(growth_id);
+        env.storage().persistent().set(&growth_key, &growth);
+        ttl_config::extend_critical_ttl(&env, &growth_key);
+        let index_key = DataKey::GrowthByAge(patient_id, age_months);
+        env.storage().persistent().set(&index_key, &growth_id);
+        ttl_config::extend_critical_ttl(&env, &index_key);
 
         Ok(())
     }
@@ -720,9 +721,9 @@ impl MaternalChildHealthContract {
             concerns,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Milestone(patient_id, age_months), &record);
+        let key = DataKey::Milestone(patient_id, age_months);
+        env.storage().persistent().set(&key, &record);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(())
     }
@@ -762,9 +763,9 @@ impl MaternalChildHealthContract {
             anticipatory_guidance_hash,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::WellChildVisit(patient_id, visit_date), &visit);
+        let key = DataKey::WellChildVisit(patient_id, visit_date);
+        env.storage().persistent().set(&key, &visit);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         Ok(())
     }
@@ -820,9 +821,9 @@ impl MaternalChildHealthContract {
     ) -> Result<(), Error> {
         let patient_id = Self::canonical_patient(&env, &patient_id);
         Self::require_patient_or_guardian(&env, &caller, &patient_id)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::AccessGrant(patient_id, grantee), &true);
+        let key = DataKey::AccessGrant(patient_id, grantee);
+        env.storage().persistent().set(&key, &true);
+        ttl_config::extend_operational_ttl(&env, &key);
         Ok(())
     }
 
@@ -865,9 +866,9 @@ impl MaternalChildHealthContract {
             return Err(Error::InvalidData);
         }
         guardians.push_back(new_guardian);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Guardians(child), &guardians);
+        let key = DataKey::Guardians(child);
+        env.storage().persistent().set(&key, &guardians);
+        ttl_config::extend_operational_ttl(&env, &key);
         Ok(())
     }
 
@@ -890,9 +891,9 @@ impl MaternalChildHealthContract {
             return Err(Error::InvalidData);
         }
         guardians.remove(index);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Guardians(child), &guardians);
+        let key = DataKey::Guardians(child);
+        env.storage().persistent().set(&key, &guardians);
+        ttl_config::extend_operational_ttl(&env, &key);
         Ok(())
     }
 
@@ -951,13 +952,14 @@ impl MaternalChildHealthContract {
             return Err(Error::InvalidData);
         }
 
-        env.storage().persistent().set(
-            &DataKey::ChildWallet(child_placeholder.clone()),
-            &real_wallet,
-        );
+        let wallet_key = DataKey::ChildWallet(child_placeholder.clone());
+        env.storage().persistent().set(&wallet_key, &real_wallet);
+        ttl_config::extend_operational_ttl(&env, &wallet_key);
+        let placeholder_key = DataKey::ChildPlaceholder(real_wallet);
         env.storage()
             .persistent()
-            .set(&DataKey::ChildPlaceholder(real_wallet), &child_placeholder);
+            .set(&placeholder_key, &child_placeholder);
+        ttl_config::extend_operational_ttl(&env, &placeholder_key);
         Ok(())
     }
 
@@ -978,10 +980,12 @@ impl MaternalChildHealthContract {
         visit_id: u64,
     ) -> Result<PrenatalVisit, Error> {
         requester.require_auth();
+        let key = DataKey::PrenatalVisit(visit_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let visit: PrenatalVisit = env
             .storage()
             .persistent()
-            .get(&DataKey::PrenatalVisit(visit_id))
+            .get(&key)
             .ok_or(Error::NotFound)?;
         let pregnancy = Self::get_pregnancy(&env, visit.pregnancy_id)?;
         Self::check_pregnancy_access(&env, &requester, &pregnancy)?;
@@ -994,10 +998,12 @@ impl MaternalChildHealthContract {
         screening_id: u64,
     ) -> Result<PrenatalScreening, Error> {
         requester.require_auth();
+        let key = DataKey::PrenatalScreening(screening_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let screening: PrenatalScreening = env
             .storage()
             .persistent()
-            .get(&DataKey::PrenatalScreening(screening_id))
+            .get(&key)
             .ok_or(Error::NotFound)?;
         let pregnancy = Self::get_pregnancy(&env, screening.pregnancy_id)?;
         Self::check_pregnancy_access(&env, &requester, &pregnancy)?;
@@ -1010,10 +1016,12 @@ impl MaternalChildHealthContract {
         ultrasound_id: u64,
     ) -> Result<UltrasoundRecord, Error> {
         requester.require_auth();
+        let key = DataKey::Ultrasound(ultrasound_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let ultrasound: UltrasoundRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Ultrasound(ultrasound_id))
+            .get(&key)
             .ok_or(Error::NotFound)?;
         let pregnancy = Self::get_pregnancy(&env, ultrasound.pregnancy_id)?;
         Self::check_pregnancy_access(&env, &requester, &pregnancy)?;
@@ -1026,10 +1034,12 @@ impl MaternalChildHealthContract {
         labor_id: u64,
     ) -> Result<LaborRecord, Error> {
         requester.require_auth();
+        let key = DataKey::Labor(labor_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let labor: LaborRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Labor(labor_id))
+            .get(&key)
             .ok_or(Error::NotFound)?;
         let pregnancy = Self::get_pregnancy(&env, labor.pregnancy_id)?;
         Self::check_pregnancy_access(&env, &requester, &pregnancy)?;
@@ -1054,10 +1064,12 @@ impl MaternalChildHealthContract {
     ) -> Result<NewbornRecord, Error> {
         requester.require_auth();
         let newborn_id = Self::canonical_patient(&env, &newborn_id);
+        let key = DataKey::Newborn(newborn_id.clone());
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         let newborn: NewbornRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Newborn(newborn_id.clone()))
+            .get(&key)
             .ok_or(Error::NotFound)?;
         if Self::is_patient_or_guardian(&env, &newborn_id, &requester)
             || Self::has_access_grant(&env, &newborn_id, &requester)
@@ -1077,15 +1089,19 @@ impl MaternalChildHealthContract {
     ) -> Result<PediatricGrowthRecord, Error> {
         requester.require_auth();
         let patient_id = Self::canonical_patient(&env, &patient_id);
+        let index_key = DataKey::GrowthByAge(patient_id, age_months);
+        ttl_config::extend_critical_ttl_if_exists(&env, &index_key);
         let growth_id: u64 = env
             .storage()
             .persistent()
-            .get(&DataKey::GrowthByAge(patient_id, age_months))
+            .get(&index_key)
             .ok_or(Error::NotFound)?;
+        let growth_key = DataKey::Growth(growth_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &growth_key);
         let growth: PediatricGrowthRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Growth(growth_id))
+            .get(&growth_key)
             .ok_or(Error::NotFound)?;
         if !Self::is_patient_or_guardian(&env, &growth.patient_id, &requester)
             && requester != growth.provider_id
@@ -1100,22 +1116,26 @@ impl MaternalChildHealthContract {
     /// placeholder its records are stored under; any other address is
     /// returned unchanged.
     fn canonical_patient(env: &Env, id: &Address) -> Address {
+        let key = DataKey::ChildPlaceholder(id.clone());
+        ttl_config::extend_operational_ttl_if_exists(env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::ChildPlaceholder(id.clone()))
+            .get(&key)
             .unwrap_or_else(|| id.clone())
     }
 
     fn bound_wallet(env: &Env, child: &Address) -> Option<Address> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::ChildWallet(child.clone()))
+        let key = DataKey::ChildWallet(child.clone());
+        ttl_config::extend_operational_ttl_if_exists(env, &key);
+        env.storage().persistent().get(&key)
     }
 
     fn load_guardians(env: &Env, child: &Address) -> Vec<Address> {
+        let key = DataKey::Guardians(child.clone());
+        ttl_config::extend_operational_ttl_if_exists(env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::Guardians(child.clone()))
+            .get(&key)
             .unwrap_or_else(|| Vec::new(env))
     }
 
@@ -1148,10 +1168,9 @@ impl MaternalChildHealthContract {
     }
 
     fn has_access_grant(env: &Env, patient_id: &Address, grantee: &Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::AccessGrant(patient_id.clone(), grantee.clone()))
-            .unwrap_or(false)
+        let key = DataKey::AccessGrant(patient_id.clone(), grantee.clone());
+        ttl_config::extend_operational_ttl_if_exists(env, &key);
+        env.storage().persistent().get(&key).unwrap_or(false)
     }
 
     /// The patient, the provider on record, or a grantee of the patient may
@@ -1186,16 +1205,20 @@ impl MaternalChildHealthContract {
     }
 
     fn get_delivery(env: &Env, delivery_id: u64) -> Result<DeliveryRecord, Error> {
+        let key = DataKey::Delivery(delivery_id);
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::Delivery(delivery_id))
+            .get(&key)
             .ok_or(Error::NotFound)
     }
 
     fn get_pregnancy(env: &Env, pregnancy_id: u64) -> Result<PregnancyRecord, Error> {
+        let key = DataKey::Pregnancy(pregnancy_id);
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
         env.storage()
             .persistent()
-            .get(&DataKey::Pregnancy(pregnancy_id))
+            .get(&key)
             .ok_or(Error::NotFound)
     }
 

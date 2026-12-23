@@ -160,19 +160,18 @@ impl MedicalClaimsSystem {
         }
         env.storage()
             .persistent()
-            .set(&DataKey::Insurer(insurer), &true);
+            .set(&DataKey::Insurer(insurer.clone()), &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Insurer(insurer));
         Ok(())
     }
 
     fn require_insurer(env: &Env, insurer: &Address) -> Result<(), Error> {
-        let registered: bool = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Insurer(insurer.clone()))
-            .unwrap_or(false);
+        let key = DataKey::Insurer(insurer.clone());
+        let registered: bool = env.storage().persistent().get(&key).unwrap_or(false);
         if !registered {
             return Err(Error::InsurerNotRegistered);
         }
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         Ok(())
     }
 
@@ -276,6 +275,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Claim(claim_id), &claim);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
 
         let mut p_claims: Vec<u64> = env
             .storage()
@@ -285,7 +285,8 @@ impl MedicalClaimsSystem {
         p_claims.push_back(claim_id);
         env.storage()
             .persistent()
-            .set(&DataKey::ProviderClaims(provider_id), &p_claims);
+            .set(&DataKey::ProviderClaims(provider_id.clone()), &p_claims);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProviderClaims(provider_id));
 
         let mut pat_claims: Vec<u64> = env
             .storage()
@@ -295,7 +296,8 @@ impl MedicalClaimsSystem {
         pat_claims.push_back(claim_id);
         env.storage()
             .persistent()
-            .set(&DataKey::PatientClaims(patient_id), &pat_claims);
+            .set(&DataKey::PatientClaims(patient_id.clone()), &pat_claims);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PatientClaims(patient_id));
 
         // Track unreconciled claims by insurer
         Self::add_to_unreconciled_index(&env, &insurer_id, claim_id);
@@ -322,6 +324,7 @@ impl MedicalClaimsSystem {
             .persistent()
             .get(&DataKey::Claim(claim_id))
             .ok_or(Error::ClaimNotFound)?;
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
 
         if claim.insurer_id != insurer_id {
             return Err(Error::NotAuthorized);
@@ -363,24 +366,30 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Claim(claim_id), &claim);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
         env.storage()
             .persistent()
             .set(&DataKey::ApprovedLines(claim_id), &approved_lines);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ApprovedLines(claim_id));
         env.storage()
             .persistent()
             .set(&DataKey::DenialInfos(claim_id), &denied_lines);
+        ttl_config::extend_critical_ttl(&env, &DataKey::DenialInfos(claim_id));
         env.storage()
             .persistent()
             .set(&DataKey::LineAllowedAmounts(claim_id), &line_allowed_amounts);
+        ttl_config::extend_critical_ttl(&env, &DataKey::LineAllowedAmounts(claim_id));
         if !is_reappeal {
             env.storage().persistent().set(
                 &DataKey::ClaimPayment(claim_id),
                 &Vec::<InsurerPaymentRecord>::new(&env),
             );
+            ttl_config::extend_critical_ttl(&env, &DataKey::ClaimPayment(claim_id));
             env.storage().persistent().set(
                 &DataKey::PatientPayment(claim_id),
                 &Vec::<PatientPaymentRecord>::new(&env),
             );
+            ttl_config::extend_critical_ttl(&env, &DataKey::PatientPayment(claim_id));
         }
 
         // Fully denied (nothing owed by either party) claims leave the unreconciled set.
@@ -417,6 +426,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Claim(claim_id), &claim);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
 
         Ok(claim_id)
     }
@@ -484,9 +494,11 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Claim(claim_id), &claim);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
         env.storage()
             .persistent()
             .set(&DataKey::ClaimPayment(claim_id), &payments);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ClaimPayment(claim_id));
 
         if claim.status == ClaimStatus::Closed {
             Self::remove_from_unreconciled_list(&env, &claim.insurer_id, claim_id);
@@ -546,9 +558,11 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Claim(claim_id), &claim);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
         env.storage()
             .persistent()
             .set(&DataKey::PatientPayment(claim_id), &payments);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PatientPayment(claim_id));
 
         if claim.status == ClaimStatus::Closed {
             Self::remove_from_unreconciled_list(&env, &claim.insurer_id, claim_id);
@@ -650,10 +664,14 @@ impl MedicalClaimsSystem {
     }
 
     fn load_claim(env: &Env, claim_id: u64) -> Result<ClaimRecord, Error> {
-        env.storage()
+        let key = DataKey::Claim(claim_id);
+        let claim: ClaimRecord = env
+            .storage()
             .persistent()
-            .get(&DataKey::Claim(claim_id))
-            .ok_or(Error::ClaimNotFound)
+            .get(&key)
+            .ok_or(Error::ClaimNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
+        Ok(claim)
     }
 
     fn validate_claim_amounts(
@@ -858,6 +876,7 @@ impl MedicalClaimsSystem {
             env.storage()
                 .persistent()
                 .set(&DataKey::ClaimPayment(claim_id), &payments);
+            ttl_config::extend_critical_ttl(&env, &DataKey::ClaimPayment(claim_id));
 
             // Emit reconciliation event
             let approved_amount = claim.approved_amount.unwrap_or(0);
@@ -897,6 +916,7 @@ impl MedicalClaimsSystem {
             env.storage()
                 .persistent()
                 .set(&DataKey::PatientPayment(claim_id), &payments);
+            ttl_config::extend_critical_ttl(&env, &DataKey::PatientPayment(claim_id));
 
             // Emit reconciliation event
             let patient_responsibility = claim.patient_responsibility.unwrap_or(0);
@@ -943,6 +963,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Claim(claim_id), &claim);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Claim(claim_id));
 
         env.events().publish(
             (symbol_short!("disputed"), claim_id),
@@ -1048,16 +1069,17 @@ impl MedicalClaimsSystem {
             page = Vec::new(env);
             page_count += 1;
             env.storage().persistent().set(&count_key, &page_count);
+            ttl_config::extend_critical_ttl(env, &count_key);
         }
 
         let slot = page.len();
         page.push_back(claim_id);
-        env.storage()
-            .persistent()
-            .set(&DataKey::InsurerUnreconciledPage(insurer_id.clone(), page_idx), &page);
-        env.storage()
-            .persistent()
-            .set(&DataKey::UnreconciledSlot(claim_id), &(page_idx, slot));
+        let page_key = DataKey::InsurerUnreconciledPage(insurer_id.clone(), page_idx);
+        env.storage().persistent().set(&page_key, &page);
+        ttl_config::extend_critical_ttl(env, &page_key);
+        let slot_key = DataKey::UnreconciledSlot(claim_id);
+        env.storage().persistent().set(&slot_key, &(page_idx, slot));
+        ttl_config::extend_critical_ttl(env, &slot_key);
     }
 
     /// Helper function to remove a claim from the insurer's unreconciled index.
@@ -1080,14 +1102,15 @@ impl MedicalClaimsSystem {
             if slot != last {
                 let moved = page.get(last).unwrap();
                 page.set(slot, moved);
-                env.storage()
-                    .persistent()
-                    .set(&DataKey::UnreconciledSlot(moved), &(page_idx, slot));
+                let moved_key = DataKey::UnreconciledSlot(moved);
+                env.storage().persistent().set(&moved_key, &(page_idx, slot));
+                ttl_config::extend_critical_ttl(env, &moved_key);
             }
             page.pop_back();
         }
 
         env.storage().persistent().set(&page_key, &page);
+        ttl_config::extend_critical_ttl(env, &page_key);
         env.storage().persistent().remove(&slot_key);
     }
 
@@ -1128,6 +1151,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::AuthorizedReviewers, &reviewers);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AuthorizedReviewers);
 
         // Clear deactivation flag if reviewer is being re-activated
         env.storage()
@@ -1152,7 +1176,8 @@ impl MedicalClaimsSystem {
 
         env.storage()
             .persistent()
-            .set(&DataKey::DeactivatedReviewers(reviewer), &true);
+            .set(&DataKey::DeactivatedReviewers(reviewer.clone()), &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::DeactivatedReviewers(reviewer));
 
         Ok(())
     }
@@ -1200,6 +1225,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Dispute(dispute_id), &dispute);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Dispute(dispute_id));
 
         // Track disputes per claim
         let mut claim_disputes: Vec<u64> = env
@@ -1211,6 +1237,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::ClaimDisputes(claim_id), &claim_disputes);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ClaimDisputes(claim_id));
 
         env.events().publish(
             (symbol_short!("dsp_open"), claim_id),
@@ -1269,6 +1296,7 @@ impl MedicalClaimsSystem {
             .persistent()
             .get(&DataKey::Dispute(dispute_id))
             .ok_or(Error::DisputeNotFound)?;
+        ttl_config::extend_critical_ttl(&env, &DataKey::Dispute(dispute_id));
 
         if dispute.status != DisputeStatus::Open {
             return Err(Error::DisputeAlreadyResolved);
@@ -1282,6 +1310,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Dispute(dispute_id), &dispute);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Dispute(dispute_id));
 
         // Clear the Disputed reconciliation state once no open dispute remains on the claim.
         let mut claim = Self::load_claim(&env, dispute.claim_id)?;
@@ -1293,6 +1322,7 @@ impl MedicalClaimsSystem {
             env.storage()
                 .persistent()
                 .set(&DataKey::Claim(dispute.claim_id), &claim);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Claim(dispute.claim_id));
         }
 
         env.events().publish(
@@ -1331,6 +1361,7 @@ impl MedicalClaimsSystem {
             .persistent()
             .get(&DataKey::Dispute(dispute_id))
             .ok_or(Error::DisputeNotFound)?;
+        ttl_config::extend_critical_ttl(&env, &DataKey::Dispute(dispute_id));
 
         if dispute.status == DisputeStatus::Closed {
             return Err(Error::InvalidStateTransition);
@@ -1342,6 +1373,7 @@ impl MedicalClaimsSystem {
         env.storage()
             .persistent()
             .set(&DataKey::Dispute(dispute_id), &dispute);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Dispute(dispute_id));
 
         env.events().publish(
             (symbol_short!("dsp_esc"), dispute.claim_id),
@@ -1358,17 +1390,25 @@ impl MedicalClaimsSystem {
 
     /// True if any dispute on the claim is still Open or Escalated.
     fn has_open_dispute(env: &Env, claim_id: u64) -> bool {
+        let disputes_key = DataKey::ClaimDisputes(claim_id);
         let dispute_ids: Vec<u64> = env
             .storage()
             .persistent()
-            .get(&DataKey::ClaimDisputes(claim_id))
+            .get(&disputes_key)
             .unwrap_or(Vec::new(env));
+        ttl_config::extend_critical_ttl_if_exists(env, &disputes_key);
         dispute_ids.iter().any(|id| {
-            env.storage()
+            let key = DataKey::Dispute(id);
+            let is_open = env
+                .storage()
                 .persistent()
-                .get::<_, DisputeRecord>(&DataKey::Dispute(id))
+                .get::<_, DisputeRecord>(&key)
                 .map(|d| d.status == DisputeStatus::Open || d.status == DisputeStatus::Escalated)
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if is_open {
+                ttl_config::extend_critical_ttl_if_exists(env, &key);
+            }
+            is_open
         })
     }
 }

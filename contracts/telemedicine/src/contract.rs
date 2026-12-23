@@ -1,6 +1,7 @@
 use crate::types::{
-    DataKey, EligibilityResult, Error, JurisdictionPolicy, ProviderLicense, PrescriptionRequest,
-    ProviderSessionWindow, RateLimitConfig, SessionRecord, VirtualVisit, VisitStatus,
+    DataKey, EligibilityResult, Error, JurisdictionPolicy, Prescription, PrescriptionRequest,
+    ProviderLicense, ProviderSessionWindow, RateLimitConfig, SessionRecord, VirtualVisit,
+    VisitStatus,
 };
 use soroban_sdk::{
     contract, contractclient, contractimpl, panic_with_error, xdr::ToXdr, Address, BytesN,
@@ -168,6 +169,7 @@ impl TelemedicineContract {
             session_start: None,
             session_end: None,
             patient_location: String::from_str(&env, ""),
+            location_confirmed: false,
             consent_documented: consent_obtained,
             recording_consent: Some(recording_consent),
         };
@@ -237,12 +239,50 @@ impl TelemedicineContract {
         Ok(())
     }
 
+    /// Patient attests their own location for a scheduled visit. The location
+    /// is only trusted for licensure checks once the patient has signed it here.
+    pub fn confirm_patient_location(
+        env: Env,
+        visit_id: u64,
+        patient: Address,
+        state: String,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        patient.require_auth();
+
+        let visit_key = DataKey::VirtualVisit(visit_id);
+        extend_critical_ttl_if_exists(&env, &visit_key);
+        let mut visit: VirtualVisit = env
+            .storage()
+            .persistent()
+            .get(&visit_key)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::VisitNotFound));
+
+        if visit.patient_id != patient {
+            panic_with_error!(&env, Error::NotAuthorized);
+        }
+
+        if visit.status != VisitStatus::Scheduled {
+            panic_with_error!(&env, Error::InvalidStatusTransition);
+        }
+
+        visit.patient_location = state.clone();
+        visit.location_confirmed = true;
+
+        env.storage().persistent().set(&visit_key, &visit);
+        extend_critical_ttl(&env, &visit_key);
+        env.events().publish(
+            (Symbol::new(&env, "patient_location_confirmed"), visit_id),
+            state,
+        );
+
+        Ok(())
+    }
+
     pub fn start_virtual_session(
         env: Env,
         visit_id: u64,
         provider_id: Address,
-        session_start_time: u64,
-        patient_location_state: String,
         provider_state: String,
     ) -> Result<(), Error> {
         provider_id.require_auth();
@@ -266,21 +306,27 @@ impl TelemedicineContract {
             panic_with_error!(&env, Error::InvalidStatusTransition);
         }
 
+        // Only the patient-attested location counts for eligibility.
+        if !visit.location_confirmed {
+            return Err(Error::PatientLocationNotConfirmed);
+        }
+
         // Enforce eligibility before allowing session start.
         let eligibility = Self::verify_telemedicine_eligibility(
             env.clone(),
             visit.patient_id.clone(),
             provider_id.clone(),
-            patient_location_state.clone(),
+            visit.patient_location.clone(),
             provider_state,
         )?;
         if !eligibility.is_eligible {
             return Err(Error::IneligibleLocation);
         }
 
+        // Session timing comes from the ledger, never from the caller.
+        let now = env.ledger().timestamp();
         visit.status = VisitStatus::InProgress;
-        visit.session_start = Some(session_start_time);
-        visit.patient_location = patient_location_state;
+        visit.session_start = Some(now);
 
         env.storage().persistent().set(&visit_key, &visit);
         extend_critical_ttl(&env, &visit_key);
@@ -288,7 +334,7 @@ impl TelemedicineContract {
         let session = SessionRecord {
             visit_id,
             caller: provider_id.clone(),
-            expires_at: session_start_time + SESSION_TTL_SECONDS,
+            expires_at: now.saturating_add(SESSION_TTL_SECONDS),
             used: false,
         };
         let session_key = DataKey::Session(visit_id);
@@ -370,8 +416,6 @@ impl TelemedicineContract {
         env: Env,
         visit_id: u64,
         provider_id: Address,
-        session_end_time: u64,
-        session_duration: u32,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
@@ -392,8 +436,16 @@ impl TelemedicineContract {
             panic_with_error!(&env, Error::InvalidStatusTransition);
         }
 
+        // End time and duration are derived on-chain from the ledger, so billing
+        // time-based codes cannot be self-reported by the provider.
+        let now = env.ledger().timestamp();
+        let started_at = visit
+            .session_start
+            .unwrap_or_else(|| panic_with_error!(&env, Error::InvalidStatusTransition));
+        let session_duration = now.saturating_sub(started_at);
+
         visit.status = VisitStatus::Completed;
-        visit.session_end = Some(session_end_time);
+        visit.session_end = Some(now);
 
         env.storage().persistent().set(&visit_key, &visit);
         extend_critical_ttl(&env, &visit_key);
@@ -668,16 +720,24 @@ impl TelemedicineContract {
             .persistent()
             .set(&DataKey::PrescriptionCount, &rx_id);
 
+        // Store patient and prescriber so reads can be authorized to those parties.
         let prescription_key = DataKey::Prescription(rx_id);
-        env.storage()
-            .persistent()
-            .set(&prescription_key, &prescription_details);
+        let prescription = Prescription {
+            rx_id,
+            patient_id,
+            prescriber_id: provider_id,
+            medication_name: prescription_details.medication_name,
+            dosage: prescription_details.dosage,
+            frequency: prescription_details.frequency,
+            duration_days: prescription_details.duration_days,
+            is_controlled_substance: prescription_details.is_controlled_substance,
+        };
+        env.storage().persistent().set(&prescription_key, &prescription);
         extend_critical_ttl(&env, &prescription_key);
 
-        env.events().publish(
-            (Symbol::new(&env, "prescription_issued"), visit_id),
-            (patient_id, prescription_details.medication_name, rx_id),
-        );
+        // Event carries only the rx_id: no patient address, medication or other PHI.
+        env.events()
+            .publish((Symbol::new(&env, "prescription_issued"), visit_id), rx_id);
 
         Ok(rx_id)
     }
@@ -708,17 +768,53 @@ impl TelemedicineContract {
         Ok(())
     }
 
-    /// Retrieve a prescription by its rx_id.
-    pub fn get_prescription(
+    /// Grant or revoke a pharmacy's right to read prescriptions (admin only).
+    pub fn set_authorized_pharmacy(
         env: Env,
-        rx_id: u64,
-    ) -> Result<PrescriptionRequest, Error> {
-        let prescription_key = DataKey::Prescription(rx_id);
-        extend_critical_ttl_if_exists(&env, &prescription_key);
+        admin: Address,
+        pharmacy: Address,
+        authorized: bool,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotAuthorized)?;
+        if admin != stored_admin {
+            return Err(Error::NotAuthorized);
+        }
         env.storage()
             .persistent()
+            .set(&DataKey::AuthorizedPharmacy(pharmacy), &authorized);
+        Ok(())
+    }
+
+    /// Retrieve a prescription by its rx_id. Readable only by the patient, the
+    /// prescriber, or a pharmacy with an active grant.
+    pub fn get_prescription(env: Env, caller: Address, rx_id: u64) -> Result<Prescription, Error> {
+        caller.require_auth();
+        let prescription_key = DataKey::Prescription(rx_id);
+        extend_critical_ttl_if_exists(&env, &prescription_key);
+        let prescription: Prescription = env
+            .storage()
+            .persistent()
             .get(&prescription_key)
-            .ok_or(Error::VisitNotFound)
+            .ok_or(Error::VisitNotFound)?;
+
+        let is_authorized_pharmacy: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AuthorizedPharmacy(caller.clone()))
+            .unwrap_or(false);
+        if caller != prescription.patient_id
+            && caller != prescription.prescriber_id
+            && !is_authorized_pharmacy
+        {
+            return Err(Error::NotAuthorized);
+        }
+        Ok(prescription)
     }
 }
 

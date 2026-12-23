@@ -29,6 +29,7 @@
 pub mod access_grant;
 pub mod admin;
 pub mod actor_verification;
+pub mod cid;
 pub mod counters;
 #[cfg(test)]
 pub mod test_utils;

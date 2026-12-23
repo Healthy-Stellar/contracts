@@ -177,18 +177,19 @@ impl AllergyTrackingContract {
 
     /// Returns true if `patient_id` has been deregistered.
     pub fn is_deregistered(env: Env, patient_id: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Deregistered(patient_id))
-            .unwrap_or(false)
+        let key = DataKey::Deregistered(patient_id);
+        extend_critical_ttl_if_exists(&env, &key);
+        env.storage().persistent().get(&key).unwrap_or(false)
     }
 
     /// Reject operations for deregistered patients.
     fn require_not_deregistered(env: &Env, patient_id: &Address) -> Result<(), Error> {
+        let key = DataKey::Deregistered(patient_id.clone());
+        extend_critical_ttl_if_exists(env, &key);
         let deregistered: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::Deregistered(patient_id.clone()))
+            .get(&key)
             .unwrap_or(false);
         if deregistered {
             return Err(Error::PatientDeregistered);
@@ -260,6 +261,7 @@ impl AllergyTrackingContract {
 
         // Check for duplicate allergies
         let patient_key = DataKey::PatientAllergies(patient_id.clone());
+        extend_critical_ttl_if_exists(&env, &patient_key);
         let patient_allergies: Vec<u64> = env
             .storage()
             .persistent()
@@ -267,6 +269,7 @@ impl AllergyTrackingContract {
             .unwrap_or(Vec::new(&env));
 
         for allergy_id in patient_allergies.iter() {
+            extend_critical_ttl_if_exists(&env, &DataKey::Allergy(allergy_id));
             let Some(allergy) = env
                 .storage()
                 .persistent()
@@ -307,10 +310,12 @@ impl AllergyTrackingContract {
         env.storage()
             .persistent()
             .set(&DataKey::Allergy(allergy_id), &record);
+        extend_critical_ttl(&env, &DataKey::Allergy(allergy_id));
 
         let mut updated = patient_allergies;
         updated.push_back(allergy_id);
         env.storage().persistent().set(&patient_key, &updated);
+        extend_critical_ttl(&env, &patient_key);
 
         env.storage()
             .instance()
@@ -362,6 +367,7 @@ impl AllergyTrackingContract {
         allergy_id: u64,
     ) -> Result<Option<AllergyRecord>, Error> {
         requester.require_auth();
+        extend_critical_ttl_if_exists(&env, &DataKey::Allergy(allergy_id));
         let record: AllergyRecord = env
             .storage()
             .persistent()
@@ -381,6 +387,7 @@ impl AllergyTrackingContract {
         env.storage()
             .persistent()
             .set(&DataKey::Allergy(allergy_id), &allergy);
+        extend_critical_ttl(&env, &DataKey::Allergy(allergy_id));
 
         let update = SeverityUpdate {
             allergy_id,
@@ -399,6 +406,7 @@ impl AllergyTrackingContract {
         env.storage()
             .persistent()
             .set(&DataKey::SeverityHistory(allergy_id), &history);
+        extend_critical_ttl(&env, &DataKey::SeverityHistory(allergy_id));
 
         env.events().publish(
             (symbol_short!("allergy"), symbol_short!("severity")),
@@ -418,6 +426,7 @@ impl AllergyTrackingContract {
     ) -> Result<Vec<u64>, Error> {
         requester.require_auth();
         let patient_key = DataKey::PatientAllergies(patient_id.clone());
+        extend_critical_ttl_if_exists(&env, &patient_key);
         let patient_allergies: Vec<u64> = env
             .storage()
             .persistent()
@@ -456,6 +465,7 @@ impl AllergyTrackingContract {
         allergy_id: u64,
     ) -> Result<Vec<SeverityUpdate>, Error> {
         requester.require_auth();
+        extend_critical_ttl_if_exists(&env, &DataKey::Allergy(allergy_id));
         let record: AllergyRecord = env
             .storage()
             .persistent()
@@ -491,6 +501,7 @@ impl AllergyTrackingContract {
     ) -> Result<Vec<InteractionWarning>, Error> {
         requester.require_auth();
         let patient_key = DataKey::PatientAllergies(patient_id.clone());
+        extend_critical_ttl_if_exists(&env, &patient_key);
         let patient_allergies: Vec<u64> = env
             .storage()
             .persistent()
@@ -526,6 +537,7 @@ impl AllergyTrackingContract {
         }
 
         let patient_key = DataKey::PatientAllergies(patient_id.clone());
+        extend_critical_ttl_if_exists(&env, &patient_key);
         let patient_allergies: Vec<u64> = env
             .storage()
             .persistent()
@@ -556,6 +568,7 @@ impl AllergyTrackingContract {
                     env.storage()
                         .persistent()
                         .set(&DataKey::Allergy(allergy_id), &allergy);
+                    extend_critical_ttl(&env, &DataKey::Allergy(allergy_id));
                 }
             }
             processed += 1;
@@ -584,6 +597,7 @@ impl AllergyTrackingContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::Deregistered(patient_id.clone()), &true);
+            extend_critical_ttl(&env, &DataKey::Deregistered(patient_id.clone()));
         }
 
         env.events().publish(
@@ -596,6 +610,7 @@ impl AllergyTrackingContract {
 
     /// Retrieve an allergy record by ID. Returns `None` for deregistered patients.
     pub fn get_allergy(env: Env, allergy_id: u64) -> Option<AllergyRecord> {
+        extend_critical_ttl_if_exists(&env, &DataKey::Allergy(allergy_id));
         let allergy: AllergyRecord = env
             .storage()
             .persistent()
@@ -611,9 +626,11 @@ impl AllergyTrackingContract {
         if Self::is_deregistered(env.clone(), patient_id.clone()) {
             return Vec::new(&env);
         }
+        let patient_key = DataKey::PatientAllergies(patient_id);
+        extend_critical_ttl_if_exists(&env, &patient_key);
         env.storage()
             .persistent()
-            .get(&DataKey::PatientAllergies(patient_id))
+            .get(&patient_key)
             .unwrap_or(Vec::new(&env))
     }
 
@@ -666,5 +683,6 @@ impl AllergyTrackingContract {
         let key = DataKey::Allergy(patient.clone(), index);
         env.storage().persistent().remove(&key);
         extend_critical_ttl(&env, &DataKey::AllergyCount(patient));
+        extend_critical_ttl(&env, &DataKey::PatientAllergies(patient));
     }
 }

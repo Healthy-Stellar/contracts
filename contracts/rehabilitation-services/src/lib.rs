@@ -275,6 +275,8 @@ pub enum DataKey {
     FunctionalOutcomes(u64),
     AuthorizationCounter,
     Authorization(u64),
+    /// auth_id -> Address of the payer that decided the authorization.
+    AuthorizationPayer(u64),
     ProgressNotes(u64),
     Discharge(u64),
     /// Auto-increment counter for measurable goals.
@@ -1189,7 +1191,7 @@ impl RehabilitationServicesContract {
 
         let discharge = DischargeRecord {
             discharge_date,
-            discharge_reason,
+            discharge_reason: discharge_reason.clone(),
             goals_met,
             final_outcomes_hash,
             home_exercise_program_hash,

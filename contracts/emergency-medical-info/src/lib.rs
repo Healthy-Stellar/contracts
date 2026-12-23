@@ -27,7 +27,8 @@
 //! overrides with justification tracking.
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address,
+    BytesN, Env, Symbol, Val, Vec,
 };
 
 /// --------------------
@@ -124,6 +125,9 @@ pub enum DataKey {
     EmergencyNotifications(Address),
     RecoveryConfig(Address),
     RecoveryProposal(Address),
+    /// Tombstone left behind by `execute_recovery`: maps the lost owner to the
+    /// address that now holds its records, so readers can follow the migration.
+    RecoveredTo(Address),
     Admin,
     /// Registered emergency responder -> active flag. Only a registered,
     /// active responder may invoke the break-glass `emergency_access_request`.
@@ -158,6 +162,11 @@ pub const EMERGENCY_ACCESS_WINDOW_SECONDS: u64 = 3600;
 /// its approval threshold before `execute_recovery` may migrate ownership.
 /// During this window the patient may cancel a malicious proposal.
 pub const RECOVERY_TIMELOCK_SECONDS: u64 = 86_400;
+
+/// Window (in seconds) after a recovery proposal's `created_at` during which it
+/// may be approved or executed. Once expired it no longer blocks a new proposal,
+/// so a stalled or abandoned proposal cannot freeze recovery indefinitely.
+pub const RECOVERY_PROPOSAL_EXPIRY_SECONDS: u64 = 2_592_000; // 30 days
 
 /// --------------------
 /// TTL Management
@@ -206,6 +215,9 @@ pub enum Error {
     RecoveryThresholdNotMet = 11,
     RecoveryTimelockNotElapsed = 12,
     DuplicateGuardian = 13,
+    InvalidRecoveryTarget = 14,
+    RecoveryProposalActive = 15,
+    RecoveryProposalExpired = 16,
 }
 
 #[contract]
@@ -554,6 +566,7 @@ impl EmergencyMedicalInfo {
             i += 1;
         }
 
+        let guardian_count = guardians.len();
         let config = RecoveryConfig {
             emergency_contact,
             guardians,
@@ -562,13 +575,26 @@ impl EmergencyMedicalInfo {
         let key = DataKey::RecoveryConfig(owner.clone());
         env.storage().persistent().set(&key, &config);
         ttl_config::extend_critical_ttl(&env, &key);
+
+        // A config change invalidates any open proposal made under the old
+        // guardian set, so the owner can always reset it by reconfiguring.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::RecoveryProposal(owner.clone()));
+
+        env.events().publish(
+            (symbol_short!("rec_cfg"), Self::pseudonym(&env, &owner)),
+            (guardian_count, recovery_threshold),
+        );
         Ok(())
     }
 
     /// Propose a new owner for an account, approved by a guardian.
     ///
     /// The proposal records the creation timestamp so the recovery timelock
-    /// can be enforced before `execute_recovery` migrates ownership.
+    /// can be enforced before `execute_recovery` migrates ownership. While a
+    /// non-expired proposal exists, a new one is rejected so a single guardian
+    /// cannot reset the timelock by re-proposing.
     pub fn propose_recovery(
         env: Env,
         guardian: Address,
@@ -590,16 +616,31 @@ impl EmergencyMedicalInfo {
         }
 
         let proposal_key = DataKey::RecoveryProposal(owner.clone());
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, RecoveryProposal>(&proposal_key)
+        {
+            if !Self::proposal_expired(&env, &existing) {
+                return Err(Error::RecoveryProposalActive);
+            }
+        }
+
         let mut approvals: Vec<Address> = Vec::new(&env);
         approvals.push_back(guardian.clone());
 
         let proposal = RecoveryProposal {
-            new_owner,
+            new_owner: new_owner.clone(),
             approvals,
             created_at: env.ledger().timestamp(),
         };
         env.storage().persistent().set(&proposal_key, &proposal);
         ttl_config::extend_critical_ttl(&env, &proposal_key);
+
+        env.events().publish(
+            (symbol_short!("rec_prop"), Self::pseudonym(&env, &owner)),
+            (Self::pseudonym(&env, &guardian), Self::pseudonym(&env, &new_owner)),
+        );
         Ok(())
     }
 
@@ -630,22 +671,59 @@ impl EmergencyMedicalInfo {
             .get(&proposal_key)
             .ok_or(Error::RecoveryProposalNotFound)?;
 
-        if !Self::contains(&proposal.approvals, &guardian) {
-            proposal.approvals.push_back(guardian);
+        if Self::proposal_expired(&env, &proposal) {
+            return Err(Error::RecoveryProposalExpired);
         }
 
+        if !Self::contains(&proposal.approvals, &guardian) {
+            proposal.approvals.push_back(guardian.clone());
+        }
+
+        let approvals = proposal.approvals.len();
         env.storage().persistent().set(&proposal_key, &proposal);
         ttl_config::extend_critical_ttl(&env, &proposal_key);
+
+        env.events().publish(
+            (symbol_short!("rec_appr"), Self::pseudonym(&env, &owner)),
+            (Self::pseudonym(&env, &guardian), approvals),
+        );
+        Ok(())
+    }
+
+    /// Cancel an open recovery proposal. Only the account owner may cancel,
+    /// which lets a legitimate owner veto a hostile proposal during the timelock.
+    pub fn cancel_recovery(env: Env, owner: Address) -> Result<(), Error> {
+        owner.require_auth();
+
+        let proposal_key = DataKey::RecoveryProposal(owner.clone());
+        let proposal: RecoveryProposal = env
+            .storage()
+            .persistent()
+            .get(&proposal_key)
+            .ok_or(Error::RecoveryProposalNotFound)?;
+        env.storage().persistent().remove(&proposal_key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "rec_cancel"),
+                Self::pseudonym(&env, &owner),
+            ),
+            Self::pseudonym(&env, &proposal.new_owner),
+        );
         Ok(())
     }
 
     /// Execute a recovery proposal once the threshold is met and the timelock
-    /// has elapsed.
+    /// has elapsed. Migrates the owner's records to `new_owner`, which must
+    /// authorize the call so the new key proves control, and leaves a
+    /// `RecoveredTo` tombstone behind for readers.
     pub fn execute_recovery(
         env: Env,
         owner: Address,
         new_owner: Address,
     ) -> Result<(), Error> {
+        new_owner.require_auth();
+
         let config_key = DataKey::RecoveryConfig(owner.clone());
         let config: RecoveryConfig = env
             .storage()
@@ -666,6 +744,10 @@ impl EmergencyMedicalInfo {
             return Err(Error::RecoveryTargetMismatch);
         }
 
+        if Self::proposal_expired(&env, &proposal) {
+            return Err(Error::RecoveryProposalExpired);
+        }
+
         if proposal.approvals.len() < config.recovery_threshold {
             return Err(Error::RecoveryThresholdNotMet);
         }
@@ -678,9 +760,31 @@ impl EmergencyMedicalInfo {
             return Err(Error::RecoveryTimelockNotElapsed);
         }
 
+        if new_owner == owner {
+            return Err(Error::InvalidRecoveryTarget);
+        }
+
+        Self::migrate_owner_records(&env, &owner, &new_owner)?;
+
+        let tombstone_key = DataKey::RecoveredTo(owner.clone());
+        env.storage().persistent().set(&tombstone_key, &new_owner);
+        ttl_config::extend_critical_ttl(&env, &tombstone_key);
+
         env.storage().persistent().remove(&proposal_key);
-        env.storage().persistent().remove(&config_key);
+
+        env.events().publish(
+            (symbol_short!("rec_exec"), Self::pseudonym(&env, &owner)),
+            Self::pseudonym(&env, &new_owner),
+        );
         Ok(())
+    }
+
+    /// Return the address that now holds the records of a lost owner, if the
+    /// account has been recovered.
+    pub fn get_recovered_to(env: Env, owner: Address) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RecoveredTo(owner))
     }
 
     /// --------------------
@@ -709,6 +813,64 @@ impl EmergencyMedicalInfo {
             proxy.require_auth();
         } else {
             patient.require_auth();
+        }
+        Ok(())
+    }
+
+    /// Pseudonymise an address for event topics/data: SHA-256 of its XDR form.
+    /// Monitors can recompute it for a known address, but the chain of events
+    /// does not reveal identities on its own.
+    fn pseudonym(env: &Env, addr: &Address) -> BytesN<32> {
+        env.crypto().sha256(&addr.to_xdr(env)).into()
+    }
+
+    fn proposal_expired(env: &Env, proposal: &RecoveryProposal) -> bool {
+        env.ledger().timestamp()
+            >= proposal
+                .created_at
+                .saturating_add(RECOVERY_PROPOSAL_EXPIRY_SECONDS)
+    }
+
+    /// Move every owner-keyed record from `owner` to `new_owner`. Fails before
+    /// writing anything if the target already holds data that would be
+    /// overwritten, so live records are never clobbered.
+    fn migrate_owner_records(env: &Env, owner: &Address, new_owner: &Address) -> Result<(), Error> {
+        let moves: [(DataKey, DataKey); 5] = [
+            (
+                DataKey::EmergencyProfile(owner.clone()),
+                DataKey::EmergencyProfile(new_owner.clone()),
+            ),
+            (
+                DataKey::DNROrder(owner.clone()),
+                DataKey::DNROrder(new_owner.clone()),
+            ),
+            (
+                DataKey::CriticalAlerts(owner.clone()),
+                DataKey::CriticalAlerts(new_owner.clone()),
+            ),
+            (
+                DataKey::HealthcareProxy(owner.clone()),
+                DataKey::HealthcareProxy(new_owner.clone()),
+            ),
+            (
+                DataKey::RecoveryConfig(owner.clone()),
+                DataKey::RecoveryConfig(new_owner.clone()),
+            ),
+        ];
+
+        let persistent = env.storage().persistent();
+        for (from, to) in moves.iter() {
+            if persistent.has(from) && persistent.has(to) {
+                return Err(Error::InvalidRecoveryTarget);
+            }
+        }
+
+        for (from, to) in moves.iter() {
+            if let Some(value) = persistent.get::<DataKey, Val>(from) {
+                persistent.set(to, &value);
+                ttl_config::extend_critical_ttl(env, to);
+                persistent.remove(from);
+            }
         }
         Ok(())
     }
