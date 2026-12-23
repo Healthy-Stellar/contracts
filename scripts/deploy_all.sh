@@ -15,6 +15,12 @@ TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32-unknown-unknown/release}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
 GIT_SHA="$(cd "$REPO_ROOT" && git rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
 DEPLOYMENT_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+CLI_VERSION=""
+
+# Set by deploy_contract (it runs in the current shell, not a subshell).
+DEPLOYED_ID=""
+DEPLOYED_WASM=""
+DEPLOYED_OPTIMIZED=false
 
 usage() {
     cat <<EOF
@@ -163,6 +169,10 @@ compute_wasm_hash() {
     fi
 }
 
+# Each manifest entry is a group of four values:
+#   <contract> <contract_id> <deployed_wasm_path> <optimized:true|false>
+# wasm_hash is computed from the file that was actually uploaded, so it
+# matches the code hash on the ledger.
 write_manifest() {
     local manifest="$1"
     local status="$2"
@@ -175,6 +185,7 @@ write_manifest() {
         printf '  "deployed_at": "%s",\n' "$(json_escape "$DEPLOYMENT_TIMESTAMP")"
         printf '  "git_sha": "%s",\n' "$(json_escape "$GIT_SHA")"
         printf '  "status": "%s",\n' "$(json_escape "$status")"
+        printf '  "cli_version": "%s",\n' "$(json_escape "$CLI_VERSION")"
         printf '  "contracts": {\n'
 
         local first=true
@@ -182,8 +193,8 @@ write_manifest() {
         while [[ $i -lt ${#contracts[@]} ]]; do
             local contract="${contracts[$i]}"
             local contract_id="${contracts[$((i+1))]}"
-            local wasm_path
-            wasm_path="$(wasm_path_for "$contract")"
+            local wasm_path="${contracts[$((i+2))]}"
+            local optimized="${contracts[$((i+3))]}"
             local wasm_hash
             wasm_hash="$(compute_wasm_hash "$wasm_path")"
 
@@ -196,10 +207,12 @@ write_manifest() {
             printf '    "%s": {\n' "$(json_escape "$contract")"
             printf '      "contract_id": "%s",\n' "$(json_escape "$contract_id")"
             printf '      "wasm_hash": "%s",\n' "$(json_escape "$wasm_hash")"
+            printf '      "wasm_file": "%s",\n' "$(json_escape "$(basename "$wasm_path")")"
+            printf '      "optimized": %s,\n' "$optimized"
             printf '      "git_sha": "%s"\n' "$(json_escape "$GIT_SHA")"
             printf '    }'
 
-            i=$((i + 2))
+            i=$((i + 4))
         done
 
         printf '\n  }\n'
@@ -216,45 +229,65 @@ contract_already_deployed() {
     grep -q '^[A-Z][A-Z0-9]*' "$manifest" 2>/dev/null
 }
 
+# Produce an up-to-date <name>.optimized.wasm next to <name>.wasm.
+# Returns 0 when the optimized file exists and is not older than the source
+# WASM, 1 otherwise. An optimized file older than the source is never reused:
+# it is regenerated, or removed if optimization fails, so a rebuild can never
+# ship a previously optimized binary.
 optimize_wasm() {
     local wasm_path="$1"
     local optimized_path="${wasm_path%.wasm}.optimized.wasm"
 
-    if [[ "$SKIP_OPTIMIZE" == true ]]; then
+    if [[ -f "$optimized_path" && ! "$wasm_path" -nt "$optimized_path" ]]; then
+        log "optimized WASM is up to date: $(basename "$optimized_path")"
         return 0
     fi
 
-    if [[ ! -f "$optimized_path" ]]; then
-        log "optimizing WASM: $(basename "$wasm_path")"
-        "$CLI_BIN" contract optimize --wasm "$wasm_path" --wasm-out "$optimized_path" || {
-            log "warning: optimization failed, using unoptimized WASM"
-            return 0
-        }
+    log "optimizing WASM: $(basename "$wasm_path")"
+    rm -f "$optimized_path"
+    if ! "$CLI_BIN" contract optimize --wasm "$wasm_path" --wasm-out "$optimized_path" >&2; then
+        rm -f "$optimized_path"
+        log "warning: optimization failed, using unoptimized WASM"
+        return 1
     fi
+
+    [[ -f "$optimized_path" ]]
 }
 
+# Deploy one contract. Sets DEPLOYED_ID, DEPLOYED_WASM (the file that was
+# uploaded) and DEPLOYED_OPTIMIZED. Call it directly, not in $(...), so those
+# variables reach the caller.
 deploy_contract() {
     local contract="$1"
     local wasm_path
     wasm_path="$(wasm_path_for "$contract")"
 
+    DEPLOYED_ID=""
+    DEPLOYED_WASM="$wasm_path"
+    DEPLOYED_OPTIMIZED=false
+
     if [[ "$DRY_RUN" == true ]]; then
-        log "would deploy ${contract} from ${wasm_path}"
-        printf 'DRY_RUN_%s\n' "${contract//-/_}"
+        if [[ "$SKIP_OPTIMIZE" == false ]]; then
+            DEPLOYED_WASM="${wasm_path%.wasm}.optimized.wasm"
+            DEPLOYED_OPTIMIZED=true
+        fi
+        log "would deploy ${contract} from ${DEPLOYED_WASM}"
+        DEPLOYED_ID="DRY_RUN_${contract//-/_}"
         return
     fi
 
     [[ -f "$wasm_path" ]] || die "missing WASM for ${contract}: ${wasm_path}"
 
-    # Optimize WASM if not skipped
-    optimize_wasm "$wasm_path"
-
-    # Use optimized version if it exists
+    # Deploy the optimized WASM only when it was (re)built from the current
+    # source; with --skip-optimize always deploy the unoptimized WASM.
     local deploy_wasm="$wasm_path"
-    local optimized_path="${wasm_path%.wasm}.optimized.wasm"
-    [[ -f "$optimized_path" ]] && deploy_wasm="$optimized_path"
+    if [[ "$SKIP_OPTIMIZE" == false ]] && optimize_wasm "$wasm_path"; then
+        deploy_wasm="${wasm_path%.wasm}.optimized.wasm"
+        DEPLOYED_OPTIMIZED=true
+    fi
+    DEPLOYED_WASM="$deploy_wasm"
 
-    log "deploying ${contract}"
+    log "deploying ${contract} from $(basename "$deploy_wasm")"
 
     # Contracts migrated to `__constructor` bind their configuration atomically
     # as part of contract creation (they no longer expose `initialize`). Pass
@@ -279,11 +312,11 @@ deploy_contract() {
         ctor_args=(${contract_ctor_args})
     fi
 
-    "$CLI_BIN" contract deploy \
+    DEPLOYED_ID="$("$CLI_BIN" contract deploy \
         --network "$NETWORK" \
         --source "$IDENTITY" \
         --wasm "$deploy_wasm" \
-        ${ctor_args:+-- "${ctor_args[@]}"}
+        ${ctor_args:+-- "${ctor_args[@]}"})"
 }
 
 cd "$REPO_ROOT"
@@ -296,13 +329,16 @@ if [[ "$DRY_RUN" == false && "$SKIP_BUILD" == false ]]; then
     cargo build --target wasm32-unknown-unknown --release --workspace
 fi
 
-log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN}"
+CLI_VERSION="$("$CLI_BIN" --version 2>/dev/null | head -n1 || true)"
+[[ -n "$CLI_VERSION" ]] || CLI_VERSION="unknown"
+
+log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN} cli=${CLI_VERSION}"
 write_manifest "$MANIFEST" "in_progress"
 
 RESULTS=()
 for contract in "${CONTRACTS[@]}"; do
-    contract_id="$(deploy_contract "$contract")"
-    RESULTS+=("$contract" "$contract_id")
+    deploy_contract "$contract"
+    RESULTS+=("$contract" "$DEPLOYED_ID" "$DEPLOYED_WASM" "$DEPLOYED_OPTIMIZED")
     write_manifest "$MANIFEST" "in_progress" "${RESULTS[@]}"
 done
 

@@ -258,6 +258,18 @@ jobs:
       - name: Run access-control tests
         run: cargo test -p access-control --verbose
 
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run ShellCheck on scripts
+        run: |
+          shellcheck --version
+          shellcheck --severity=error scripts/*.sh
+
   truncation-marker-check:
     name: Truncation Marker Check
     runs-on: ubuntu-latest
