@@ -21,6 +21,7 @@ fn enc_ref(env: &Env) -> EncryptedEnvelopeRef {
 fn setup() -> (Env, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(10_000_000);
     let provider = Address::generate(&env);
     let patient = Address::generate(&env);
     (env, provider, patient)
@@ -1049,6 +1050,7 @@ fn test_full_care_plan_workflow() {
 fn test_deregister_patient_discontinues_active_plans() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(10_000_000);
 
     let contract_id = env.register(CarePlanContract, ());
     let client = CarePlanContractClient::new(&env, &contract_id);
@@ -1088,6 +1090,7 @@ fn test_deregister_patient_discontinues_active_plans() {
 fn test_deregister_patient_removes_patient_plans_index() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(10_000_000);
 
     let contract_id = env.register(CarePlanContract, ());
     let client = CarePlanContractClient::new(&env, &contract_id);
@@ -1128,6 +1131,7 @@ fn test_deregister_patient_removes_patient_plans_index() {
 fn test_add_care_goal_after_deregister_patient_fails() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(10_000_000);
 
     let contract_id = env.register(CarePlanContract, ());
     let client = CarePlanContractClient::new(&env, &contract_id);
@@ -1167,6 +1171,7 @@ fn test_add_care_goal_after_deregister_patient_fails() {
 fn test_plan_child_mutators_reject_on_closed_plan() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(10_000_000);
 
     let contract_id = env.register(CarePlanContract, ());
     let client = CarePlanContractClient::new(&env, &contract_id);
@@ -1220,9 +1225,10 @@ fn test_plan_child_mutators_reject_on_closed_plan() {
 }
 
 #[test]
-fn test_mark_goal_achieved_and_resolve_barrier_allowed_on_closed_plan() {
+fn test_mark_goal_achieved_and_resolve_barrier_rejected_on_closed_plan() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(10_000_000);
 
     let contract_id = env.register(CarePlanContract, ());
     let client = CarePlanContractClient::new(&env, &contract_id);
@@ -1263,19 +1269,21 @@ fn test_mark_goal_achieved_and_resolve_barrier_allowed_on_closed_plan() {
 
     client.deregister_patient(&patient); // plan now Discontinued
 
-    // Closing out pre-existing items on a discontinued plan is still allowed.
-    client.mark_goal_achieved(
+    // Closed plans reject goal achievement and barrier resolution.
+    let achieved = client.try_mark_goal_achieved(
         &goal_id,
         &provider,
         &1_150_000u64,
         &enc_ref(&env),
     );
-    client.resolve_barrier(
+    assert_eq!(achieved, Err(Ok(Error::CarePlanClosed)));
+    let resolved = client.try_resolve_barrier(
         &barrier_id,
         &provider,
         &enc_ref(&env),
         &1_150_000u64,
     );
+    assert_eq!(resolved, Err(Ok(Error::CarePlanClosed)));
 }
 
 // -----------------------------------------------------------------------

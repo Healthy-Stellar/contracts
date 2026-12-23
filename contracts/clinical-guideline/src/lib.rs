@@ -27,19 +27,24 @@
 //! control to clinical recommendations. Query access restricted to authorized providers and clinicians.
 //!
 //! **Audit Controls:** Guideline registrations and updates emit events with the evidence level and
-//! acting admin for traceability. Reminder creation emits an event naming patient and provider.
+//! acting admin for traceability. Reminder create/resolve events carry a salted patient pseudonym
+//! rather than the patient or provider address.
 //!
 //! **Data Retention Policy:** Guideline metadata stored for clinical reference. Reminders retained
-//! with creation timestamps.
+//! with creation timestamps and resolution status.
 //!
 //! **Encryption/Integrity:** Guideline criteria and recommendation content are referenced by hash so
 //! off-chain evaluators can verify they apply the registered version. Evidence levels classified
 //! (e.g., A, B, C).
 
+use shared::pagination::MAX_PAGE_SIZE;
 use soroban_sdk::{
-    Address, BytesN, Env, String, Symbol, contract, contracterror, contractimpl, contracttype,
-    symbol_short,
+    Address, BytesN, Env, String, Symbol, Vec, contract, contracterror, contractimpl,
+    contracttype, symbol_short,
 };
+
+/// Upper bound on the number of versions returned by one `get_guideline_history` page.
+const MAX_HISTORY_PAGE_SIZE: u32 = 50;
 
 // --- Custom Error Types ---
 #[contracterror]
@@ -49,16 +54,31 @@ pub enum Error {
     NotAuthorized = 1,
     GuidelineNotFound = 2,
     InvalidInput = 3,
+    ReminderNotFound = 4,
+    ReminderCapReached = 5,
+    ReminderAlreadyResolved = 6,
 }
 
 // --- Data Structures ---
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReminderStatus {
+    Pending,
+    Completed,
+    Dismissed,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reminder {
     pub reminder_id: u64,
     pub patient_id: Address,
+    pub reminder_type: Symbol,
+    pub priority: Symbol,
     pub due_date: u64,
+    pub created_by: Address,
     pub created_at: u64,
+    pub status: ReminderStatus,
 }
 
 #[contracttype]
@@ -67,7 +87,12 @@ pub struct GuidelineMetadata {
     pub condition: String,
     pub criteria_hash: BytesN<32>,
     pub recommendation_hash: BytesN<32>,
+    /// One of `A`, `B`, `C`, `D` or `expert`.
     pub evidence_level: Symbol,
+    /// 1 on registration, incremented by one on every update.
+    pub version: u32,
+    /// Ledger timestamp at which this version was registered or updated.
+    pub effective_from: u64,
 }
 
 // --- Data key enum ---
@@ -75,9 +100,13 @@ pub struct GuidelineMetadata {
 pub enum DataKey {
     Admin,
     ProviderRegistry,
-    Guideline(String),
+    Guideline(String),              // guideline_id -> current GuidelineMetadata
+    GuidelineVersion(String, u32),  // (guideline_id, version) -> GuidelineMetadata
     ReminderCounter(Address),       // patient_id -> u64 (next reminder_id)
     Reminder(Address, u64),         // (patient_id, reminder_id) -> Reminder
+    OpenReminderCount(Address),     // patient_id -> u32 (Pending reminders)
+    ReminderGrant(Address, Address), // (patient_id, provider_id) -> true when granted
+    ReminderGrantIndex(Address),    // patient_id -> Vec<Address> of granted providers
 }
 
 #[contract]
@@ -131,29 +160,40 @@ impl ClinicalGuidelineContract {
             return Err(Error::NotAuthorized);
         }
 
+        if !Self::is_allowed_evidence_level(&evidence_level) {
+            return Err(Error::InvalidInput);
+        }
+
         // Reject silent overwrite — existing guideline_id must not already exist
-        let key = DataKey::Guideline(guideline_id.clone());
-        if env.storage().persistent().has(&key) {
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Guideline(guideline_id.clone()))
+        {
             return Err(Error::InvalidInput);
         }
 
         let metadata = GuidelineMetadata {
             condition: condition.clone(),
-            criteria_hash,
-            recommendation_hash,
+            criteria_hash: criteria_hash.clone(),
+            recommendation_hash: recommendation_hash.clone(),
             evidence_level,
+            version: 1,
+            effective_from: env.ledger().timestamp(),
         };
 
-        env.storage().persistent().set(&key, &metadata);
+        Self::store_guideline_version(&env, &guideline_id, &metadata);
 
         env.events().publish(
             (symbol_short!("reg_guide"), guideline_id),
-            (condition, admin),
+            (1u32, criteria_hash, recommendation_hash, condition, admin),
         );
 
         Ok(())
     }
 
+    /// Register a new version of an existing guideline. Prior versions remain
+    /// readable via `get_guideline_version` and `get_guideline_history`.
     pub fn update_clinical_guideline(
         env: Env,
         admin: Address,
@@ -175,40 +215,116 @@ impl ClinicalGuidelineContract {
             return Err(Error::NotAuthorized);
         }
 
-        let key = DataKey::Guideline(guideline_id.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(Error::GuidelineNotFound);
+        let current = Self::get_guideline(env.clone(), guideline_id.clone())?;
+
+        if !Self::is_allowed_evidence_level(&evidence_level) {
+            return Err(Error::InvalidInput);
         }
+
+        let version = current
+            .version
+            .checked_add(1)
+            .ok_or(Error::InvalidInput)?;
 
         let metadata = GuidelineMetadata {
             condition: condition.clone(),
-            criteria_hash,
-            recommendation_hash,
+            criteria_hash: criteria_hash.clone(),
+            recommendation_hash: recommendation_hash.clone(),
             evidence_level,
+            version,
+            effective_from: env.ledger().timestamp(),
         };
 
-        env.storage().persistent().set(&key, &metadata);
+        Self::store_guideline_version(&env, &guideline_id, &metadata);
 
         env.events().publish(
             (symbol_short!("upd_guide"), guideline_id),
-            (condition, admin),
+            (version, criteria_hash, recommendation_hash, condition, admin),
         );
 
         Ok(())
+    }
+
+    /// Return the current (latest) version of a guideline.
+    pub fn get_guideline(env: Env, guideline_id: String) -> Result<GuidelineMetadata, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Guideline(guideline_id))
+            .ok_or(Error::GuidelineNotFound)
+    }
+
+    /// Return a specific version of a guideline (versions start at 1).
+    pub fn get_guideline_version(
+        env: Env,
+        guideline_id: String,
+        version: u32,
+    ) -> Result<GuidelineMetadata, Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::GuidelineVersion(guideline_id, version))
+            .ok_or(Error::GuidelineNotFound)
+    }
+
+    /// Return one page of a guideline's version history, oldest first.
+    ///
+    /// `page` is zero-based and `page_size` must be in `1..=MAX_HISTORY_PAGE_SIZE`.
+    /// A page past the last version returns an empty list.
+    pub fn get_guideline_history(
+        env: Env,
+        guideline_id: String,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<GuidelineMetadata>, Error> {
+        if page_size == 0 || page_size > MAX_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidInput);
+        }
+
+        let current = Self::get_guideline(env.clone(), guideline_id.clone())?;
+
+        let start = u64::from(page) * u64::from(page_size);
+        let end = core::cmp::min(
+            start + u64::from(page_size),
+            u64::from(current.version),
+        );
+
+        let mut history = Vec::new(&env);
+        let mut version = start + 1;
+        while version <= end {
+            history.push_back(Self::get_guideline_version(
+                env.clone(),
+                guideline_id.clone(),
+                version as u32,
+            )?);
+            version += 1;
+        }
+        Ok(history)
     }
 
     pub fn create_reminder(
         env: Env,
         patient_id: Address,
         provider_id: Address,
-        _reminder_type: Symbol,
+        reminder_type: Symbol,
         due_date: u64,
-        _priority: Symbol,
+        priority: Symbol,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
-        if !Self::is_provider_registered(&env, &provider_id) {
+        if !Self::is_provider_registered(&env, &provider_id)
+            || !Self::has_reminder_grant(&env, &patient_id, &provider_id)
+        {
             return Err(Error::NotAuthorized);
+        }
+
+        let now = env.ledger().timestamp();
+        if due_date <= now {
+            return Err(Error::InvalidInput);
+        }
+
+        let open_key = DataKey::OpenReminderCount(patient_id.clone());
+        let open_count: u32 = env.storage().persistent().get(&open_key).unwrap_or(0);
+        if open_count >= MAX_OPEN_REMINDERS {
+            return Err(Error::ReminderCapReached);
         }
 
         let counter_key = DataKey::ReminderCounter(patient_id.clone());
@@ -221,28 +337,40 @@ impl ClinicalGuidelineContract {
         let reminder = Reminder {
             reminder_id,
             patient_id: patient_id.clone(),
+            reminder_type: reminder_type.clone(),
+            priority,
             due_date,
-            created_at: env.ledger().timestamp(),
+            created_by: provider_id,
+            created_at: now,
+            status: ReminderStatus::Pending,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Reminder(patient_id.clone(), reminder_id), &reminder);
+        let reminder_key = DataKey::Reminder(patient_id.clone(), reminder_id);
+        env.storage().persistent().set(&reminder_key, &reminder);
+        ttl_config::extend_critical_ttl(&env, &reminder_key);
         env.storage()
             .persistent()
             .set(&counter_key, &(reminder_id + 1));
+        env.storage()
+            .persistent()
+            .set(&open_key, &(open_count + 1));
 
+        let patient_pseudonym = shared::events::patient_pseudonym(
+            &env,
+            &symbol_short!("guideline"),
+            &patient_id,
+        );
         env.events().publish(
             (symbol_short!("create_rem"), reminder_id),
-            (patient_id, provider_id),
+            (Self::patient_pseudonym(&env, &patient_id), reminder_type),
         );
 
         Ok(reminder_id)
     }
 
     /// Read a reminder. The caller must authorize and be either the patient
-    /// the reminder belongs to or a provider registered in the provider
-    /// registry.
+    /// the reminder belongs to or a registered provider holding a grant from
+    /// that patient.
     pub fn get_reminder(
         env: Env,
         caller: Address,
@@ -250,13 +378,181 @@ impl ClinicalGuidelineContract {
         reminder_id: u64,
     ) -> Result<Reminder, Error> {
         caller.require_auth();
-        if caller != patient_id && !Self::is_provider_registered(&env, &caller) {
-            return Err(Error::NotAuthorized);
-        }
+        Self::require_reminder_reader(&env, &caller, &patient_id)?;
         env.storage()
             .persistent()
             .get(&DataKey::Reminder(patient_id, reminder_id))
-            .ok_or(Error::GuidelineNotFound)
+            .ok_or(Error::ReminderNotFound)
+    }
+
+    /// List one page (up to `MAX_PAGE_SIZE` reminders) of a patient's reminders.
+    /// Reminder ids are sequential, so page `n` covers ids
+    /// `[n * MAX_PAGE_SIZE + 1, (n + 1) * MAX_PAGE_SIZE]`. Same access rules as
+    /// `get_reminder`.
+    pub fn list_reminders(
+        env: Env,
+        caller: Address,
+        patient_id: Address,
+        page: u32,
+    ) -> Result<Vec<Reminder>, Error> {
+        caller.require_auth();
+        Self::require_reminder_reader(&env, &caller, &patient_id)?;
+
+        let mut reminders = Vec::new(&env);
+        let counter: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ReminderCounter(patient_id.clone()))
+            .unwrap_or(1);
+        let page_size = MAX_PAGE_SIZE as u64;
+        let start = 1 + (page as u64) * page_size;
+        if start >= counter {
+            return Ok(reminders);
+        }
+        let end = core::cmp::min(start + page_size, counter);
+        for reminder_id in start..end {
+            if let Some(reminder) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Reminder>(&DataKey::Reminder(patient_id.clone(), reminder_id))
+            {
+                reminders.push_back(reminder);
+            }
+        }
+        Ok(reminders)
+    }
+
+    /// Mark a Pending reminder as Completed. Callable by the patient or the
+    /// provider that created it (the provider must still be registered and
+    /// granted).
+    pub fn complete_reminder(
+        env: Env,
+        caller: Address,
+        patient_id: Address,
+        reminder_id: u64,
+    ) -> Result<(), Error> {
+        Self::resolve_reminder(
+            &env,
+            caller,
+            patient_id,
+            reminder_id,
+            ReminderStatus::Completed,
+            symbol_short!("rem_done"),
+        )
+    }
+
+    /// Mark a Pending reminder as Dismissed. Same authority as `complete_reminder`.
+    pub fn dismiss_reminder(
+        env: Env,
+        caller: Address,
+        patient_id: Address,
+        reminder_id: u64,
+    ) -> Result<(), Error> {
+        Self::resolve_reminder(
+            &env,
+            caller,
+            patient_id,
+            reminder_id,
+            ReminderStatus::Dismissed,
+            symbol_short!("rem_dism"),
+        )
+    }
+
+    fn resolve_reminder(
+        env: &Env,
+        caller: Address,
+        patient_id: Address,
+        reminder_id: u64,
+        status: ReminderStatus,
+        event_topic: Symbol,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(env);
+        caller.require_auth();
+
+        let key = DataKey::Reminder(patient_id.clone(), reminder_id);
+        let mut reminder: Reminder = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::ReminderNotFound)?;
+
+        if caller != patient_id {
+            if caller != reminder.created_by {
+                return Err(Error::NotAuthorized);
+            }
+            Self::require_reminder_reader(env, &caller, &patient_id)?;
+        }
+        if reminder.status != ReminderStatus::Pending {
+            return Err(Error::ReminderAlreadyResolved);
+        }
+
+        reminder.status = status;
+        env.storage().persistent().set(&key, &reminder);
+
+        let open_key = DataKey::OpenReminderCount(patient_id.clone());
+        let open_count: u32 = env.storage().persistent().get(&open_key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&open_key, &open_count.saturating_sub(1));
+
+        env.events().publish(
+            (event_topic, reminder_id),
+            Self::patient_pseudonym(env, &patient_id),
+        );
+        Ok(())
+    }
+
+    /// Patient themselves, or a registered provider holding a grant from the patient.
+    fn require_reminder_reader(
+        env: &Env,
+        caller: &Address,
+        patient_id: &Address,
+    ) -> Result<(), Error> {
+        if caller == patient_id {
+            return Ok(());
+        }
+        if !Self::is_provider_registered(env, caller)
+            || !Self::has_reminder_grant(env, patient_id, caller)
+        {
+            return Err(Error::NotAuthorized);
+        }
+        Ok(())
+    }
+
+    fn has_reminder_grant(env: &Env, patient_id: &Address, provider_id: &Address) -> bool {
+        shared::access_grant::has_access(
+            env,
+            &DataKey::ReminderGrant(patient_id.clone(), provider_id.clone()),
+        )
+    }
+
+    /// Salted, contract-specific pseudonym used as the patient correlator in
+    /// reminder events so the care relationship is not published in clear.
+    fn patient_pseudonym(env: &Env, patient_id: &Address) -> BytesN<32> {
+        let mut data = Bytes::from_slice(env, b"clinical-guideline:reminder:v1");
+        data.append(&patient_id.clone().to_xdr(env));
+        env.crypto().sha256(&data).into()
+    }
+
+    /// Persist a guideline version and point the current-version pointer at it.
+    fn store_guideline_version(env: &Env, guideline_id: &String, metadata: &GuidelineMetadata) {
+        let current_key = DataKey::Guideline(guideline_id.clone());
+        let version_key = DataKey::GuidelineVersion(guideline_id.clone(), metadata.version);
+        env.storage().persistent().set(&current_key, metadata);
+        env.storage().persistent().set(&version_key, metadata);
+        ttl_config::extend_critical_ttl(env, &current_key);
+        ttl_config::extend_critical_ttl(env, &version_key);
+    }
+
+    fn is_allowed_evidence_level(evidence_level: &Symbol) -> bool {
+        [
+            symbol_short!("A"),
+            symbol_short!("B"),
+            symbol_short!("C"),
+            symbol_short!("D"),
+            symbol_short!("expert"),
+        ]
+        .contains(evidence_level)
     }
 
     fn is_provider_registered(env: &Env, provider: &Address) -> bool {
@@ -272,4 +568,5 @@ impl ClinicalGuidelineContract {
     }
 }
 
+#[cfg(test)]
 mod test;

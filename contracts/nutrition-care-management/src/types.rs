@@ -23,6 +23,8 @@ pub enum Error {
     CarePlanContractNotConfigured = 13,
     OutcomeNotLinked = 14,
     DietContraindicatedWithMedication = 15,
+    /// Prescription lookup failed; the contraindication check fails closed.
+    ContraindicationCheckFailed = 16,
 }
 
 // -----------------------------------------------------------------------
@@ -296,6 +298,8 @@ pub enum DataKey {
     ContraindicationList(Symbol),
     /// admin address authorized to manage contraindication lists (#562)
     ContraindicationAdmin,
+    /// proposed next contraindication admin, pending `accept_admin` (rotation)
+    PendingContraindicationAdmin,
 }
 
 /// Paginated outcome history result (#566).

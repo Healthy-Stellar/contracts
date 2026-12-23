@@ -102,6 +102,18 @@ pub mod hints {
     pub const ALREADY_EXISTS: &str =
         "AlreadyExists: this resource has already been created. \
          Use the update or amend operation instead of create.";
+
+    // ── Medical claims ────────────────────────────────────────────────────────
+
+    /// A claim's service date is invalid (e.g. in the future).
+    pub const INVALID_SERVICE_DATE: &str =
+        "InvalidServiceDate: the claim's service date is invalid. \
+         The service date must not be in the future relative to the ledger timestamp.";
+
+    /// A payment was attempted against a disputed claim.
+    pub const CLAIM_DISPUTED: &str =
+        "ClaimDisputed: this claim is under dispute and cannot be paid. \
+         Resolve the dispute and clear reconciliation_status before submitting payment.";
 }
 
 #[cfg(test)]
@@ -123,6 +135,8 @@ mod tests {
         assert!(!hints::NOT_FOUND_PATIENT.is_empty());
         assert!(!hints::CONSENT_NOT_GRANTED.is_empty());
         assert!(!hints::ALREADY_EXISTS.is_empty());
+        assert!(!hints::INVALID_SERVICE_DATE.is_empty());
+        assert!(!hints::CLAIM_DISPUTED.is_empty());
     }
 
     #[test]
@@ -143,6 +157,8 @@ mod tests {
             hints::NOT_FOUND_PATIENT,
             hints::CONSENT_NOT_GRANTED,
             hints::ALREADY_EXISTS,
+            hints::INVALID_SERVICE_DATE,
+            hints::CLAIM_DISPUTED,
         ];
         for hint in &all {
             // No hint should contain a raw numeric ID or address-like string.

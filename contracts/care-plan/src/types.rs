@@ -30,6 +30,14 @@ pub enum Error {
     InvalidEncryptedRef = 15,
     /// The plan owner or the patient cannot be added as a care-team member.
     InvalidTeamMember = 16,
+    /// An event date is before the plan's start date or after the current ledger time.
+    InvalidDate = 17,
+    /// The review frequency is zero, or the next review date overflows.
+    InvalidSchedule = 18,
+    /// The goal already holds the maximum number of progress entries.
+    GoalProgressFull = 19,
+    /// The plan already indexes the maximum number of goals, interventions, barriers or reviews.
+    PlanIndexFull = 20,
 }
 
 // -----------------------------------------------------------------------
@@ -96,7 +104,6 @@ pub struct CareGoal {
     pub target_date: u64,
     pub priority: Symbol,
     pub status: GoalStatus,
-    pub progress_entries: Vec<ProgressEntry>,
     pub achievement_date: Option<u64>,
     pub outcome_notes: Option<EncryptedEnvelopeRef>,
     pub created_by: Address,
@@ -226,6 +233,10 @@ pub enum DataKey {
     CarePlan(u64),
     /// goal_id -> CareGoal
     Goal(u64),
+    /// goal_id -> number of progress entries recorded so far
+    GoalProgressCount(u64),
+    /// (goal_id, seq) -> ProgressEntry, seq ranges over 0..GoalProgressCount(goal_id)
+    GoalProgress(u64, u32),
     /// intervention_id -> Intervention
     Intervention(u64),
     /// barrier_id -> Barrier

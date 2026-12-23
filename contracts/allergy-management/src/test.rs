@@ -373,6 +373,7 @@ fn test_check_drug_allergy_interaction() {
         &patient,
         &provider,
         &String::from_str(&env, "Penicillin"),
+        &String::from_str(&env, "Penicillin"),
     );
 
     assert_eq!(interactions.len(), 1);
@@ -405,6 +406,7 @@ fn test_check_drug_no_interaction() {
     let interactions = client.check_drug_allergy_interaction(
         &patient,
         &provider,
+        &String::from_str(&env, "Aspirin"),
         &String::from_str(&env, "Aspirin"),
     );
 
@@ -478,6 +480,7 @@ fn test_check_drug_interaction_case_insensitive() {
         &patient,
         &provider,
         &String::from_str(&env, "penicillin"),
+        &String::from_str(&env, "penicillin"),
     );
 
     assert_eq!(interactions.len(), 1);
@@ -491,6 +494,7 @@ fn test_check_drug_interaction_case_insensitive() {
         &patient,
         &provider,
         &String::from_str(&env, "PENICILLIN"),
+        &String::from_str(&env, "PENICILLIN"),
     );
 
     assert_eq!(interactions.len(), 1);
@@ -501,6 +505,7 @@ fn test_check_drug_interaction_case_insensitive() {
     let interactions = client.check_drug_allergy_interaction(
         &patient,
         &provider,
+        &String::from_str(&env, "aSPIRIN"),
         &String::from_str(&env, "aSPIRIN"),
     );
 

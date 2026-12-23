@@ -334,6 +334,68 @@ fn test_failed_inclusion_rule_appears_in_disqualifying_factors() {
     assert_eq!(result.disqualifying_factors.len(), 1);
 }
 
+#[test]
+fn test_disqualifying_factors_lists_failed_inclusions_and_matched_exclusions() {
+    let (env, _, pi, patient, client) = create_test_env();
+
+    let trial_record_id = client.register_clinical_trial(
+        &pi,
+        &String::from_str(&env, "TRIAL-ELIG-03"),
+        &String::from_str(&env, "Disqualifying Factors Study"),
+        &symbol_short!("phase2"),
+        &create_protocol_hash(&env),
+        &1000,
+        &5000,
+        &100,
+        &String::from_str(&env, "IRB-2024-202"),
+    );
+
+    // Two inclusion rules: the first is satisfied, the second is not.
+    let inclusion = Vec::from_array(
+        &env,
+        [
+            make_rule(&env, "age", "30"),
+            make_rule(&env, "bmi", "25"),
+        ],
+    );
+    // One exclusion rule that the patient matches.
+    let exclusion = Vec::from_array(
+        &env,
+        [make_rule(&env, "pregnancy", "yes")],
+    );
+
+    client.define_eligibility_criteria(&trial_record_id, &pi, &inclusion, &exclusion);
+
+    let patient_data_hash = create_protocol_hash(&env);
+    let evaluation_artifacts = Vec::from_array(
+        &env,
+        [
+            String::from_str(&env, "age=30"),
+            String::from_str(&env, "bmi=31"),
+            String::from_str(&env, "pregnancy=yes"),
+        ],
+    );
+
+    let result = client.check_patient_eligibility(
+        &trial_record_id,
+        &patient,
+        &patient_data_hash,
+        &evaluation_artifacts,
+    );
+
+    assert!(!result.eligible);
+    // Exactly one failed inclusion rule plus one matched exclusion rule.
+    assert_eq!(result.disqualifying_factors.len(), 2);
+    assert_eq!(
+        result.disqualifying_factors.get(0).unwrap(),
+        String::from_str(&env, "bmi=31"),
+    );
+    assert_eq!(
+        result.disqualifying_factors.get(1).unwrap(),
+        String::from_str(&env, "pregnancy=yes"),
+    );
+}
+
 // ── #1096: DSMB independence, membership locking, and resume flow ─────────────
 
 fn setup_active_trial(
