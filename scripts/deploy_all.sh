@@ -11,7 +11,7 @@ SKIP_BUILD=false
 SKIP_OPTIMIZE=false
 SKIP_INIT=false
 CLI_BIN="${CLI_BIN:-stellar}"
-TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32-unknown-unknown/release}"
+TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32v1-none/release}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
 GIT_SHA="$(cd "$REPO_ROOT" && git rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
 DEPLOYMENT_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
@@ -293,7 +293,7 @@ MANIFEST_SIG="${MANIFEST_DIR}/${NETWORK}.json.sig"
 
 if [[ "$DRY_RUN" == false && "$SKIP_BUILD" == false ]]; then
     log "building workspace WASM artifacts"
-    cargo build --target wasm32-unknown-unknown --release --workspace
+    cargo build --target wasm32v1-none --release --workspace
 fi
 
 log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN}"

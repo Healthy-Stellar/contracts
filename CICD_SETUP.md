@@ -361,7 +361,7 @@ git push
 **Problem:** Contracts don't compile to WASM
 
 **Solution:**
-1. Test locally: `cargo build --release --target wasm32-unknown-unknown`
+1. Test locally: `cargo build --release --target wasm32v1-none`
 2. Check for platform-specific dependencies
 3. Ensure all contracts use `#![no_std]`
 4. Review `soroban-sdk` compatibility

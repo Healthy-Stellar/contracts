@@ -15,7 +15,7 @@ NC='\033[0m'
 echo "Checking WASM binary sizes against limit (128 KB)..."
 echo ""
 
-WASM_DIR="target/wasm32-unknown-unknown/release/optimized"
+WASM_DIR="target/wasm32v1-none/release/optimized"
 
 if [ ! -d "$WASM_DIR" ]; then
     echo -e "${RED}Error: Optimized WASM directory not found.${NC}"

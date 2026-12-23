@@ -13,7 +13,7 @@ crate's own non-test `#[contractimpl]` blocks, and fails on:
   * extra exports   (leaked from a dependency),
   * missing exports (e.g. a `__constructor` lost to a symbol clash).
 
-Usage: scripts/check-wasm-exports.py [--target wasm32-unknown-unknown]
+Usage: scripts/check-wasm-exports.py [--target wasm32v1-none]
 """
 import argparse
 import glob
@@ -181,7 +181,7 @@ def crate_expected_exports(crate_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", default="wasm32-unknown-unknown")
+    ap.add_argument("--target", default="wasm32v1-none")
     ap.add_argument("--contracts-dir", default="contracts")
     args = ap.parse_args()
 

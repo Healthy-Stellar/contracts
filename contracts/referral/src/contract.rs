@@ -2,13 +2,34 @@ use crate::types::{DataKey, Error, Referral, ReferralStatus};
 use shared::privacy::validate_nonzero_address;
 use shared::counters::safe_increment;
 use shared::pagination::{self, PageParams};
-use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, IntoVal, Symbol, Vec, vec};
+use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol, Val, Vec, vec};
 
 /// Maximum number of referral ids stored in a single index page.
 const INDEX_PAGE_SIZE: u32 = 20;
 
 #[contract]
 pub struct ReferralContract;
+
+/// Publishes a referral event through `shared::events::emit_redacted`.
+///
+/// The event carries only the referral id, a SHA-256 commitment to the
+/// event-specific values (`payload`, XDR-encoded) and the `provider` actor
+/// role. The patient address is never published, and no pseudonym is
+/// emitted: the referral id is the public correlator.
+fn emit_referral_event<T>(env: &Env, topic: &str, referral_id: u64, payload: &T)
+where
+    T: IntoVal<Env, Val> + Clone,
+{
+    let content_hash: BytesN<32> = env.crypto().sha256(&payload.clone().to_xdr(env)).into();
+    shared::events::emit_redacted(
+        env,
+        Symbol::new(env, topic),
+        referral_id,
+        content_hash,
+        Symbol::new(env, "provider"),
+        None,
+    );
+}
 
 #[contractimpl]
 impl ReferralContract {
@@ -197,12 +218,11 @@ impl ReferralContract {
 
         // Emit events for extended data that is not stored in the state struct to save space.
         // Only hashes are published; no free-text clinical content leaves the contract.
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_created"),
+            "referral_created",
             referral_id,
-            &referral.patient_id,
-            (clinical_summary_hash, requested_services_hash),
+            &(clinical_summary_hash, requested_services_hash),
         );
 
         Ok(referral_id)
@@ -307,13 +327,7 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
-            &env,
-            Symbol::new(&env, "referral_accepted"),
-            referral_id,
-            &referral.patient_id,
-            estimated_appointment_date,
-        );
+        emit_referral_event(&env, "referral_accepted", referral_id, &estimated_appointment_date);
 
         Ok(())
     }
@@ -353,12 +367,11 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_declined"),
+            "referral_declined",
             referral_id,
-            &referral.patient_id,
-            (decline_reason_hash, suggest_alternative),
+            &(decline_reason_hash, suggest_alternative),
         );
 
         Ok(())
@@ -458,12 +471,11 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_status_updated"),
+            "referral_status_updated",
             referral_id,
-            &referral.patient_id,
-            (status, status_note_hash),
+            &(status, status_note_hash),
         );
 
         Ok(())
@@ -504,16 +516,11 @@ impl ReferralContract {
             .persistent()
             .set(&DataKey::Referral(referral_id), &referral);
         ttl_config::extend_persistent_ttl(&env, &DataKey::Referral(referral_id));
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "referral_completed"),
+            "referral_completed",
             referral_id,
-            &referral.patient_id,
-            (
-                consultation_summary_hash,
-                recommendations_hash,
-                followup_required,
-            ),
+            &(consultation_summary_hash, recommendations_hash, followup_required),
         );
 
         Ok(())
@@ -543,12 +550,11 @@ impl ReferralContract {
             return Err(Error::NotAuthorized);
         }
 
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "care_summary_shared"),
+            "care_summary_shared",
             referral_id,
-            &referral.patient_id,
-            (from_provider, summary_type, summary_hash),
+            &(from_provider, summary_type, summary_hash),
         );
 
         Ok(())
@@ -577,12 +583,11 @@ impl ReferralContract {
             return Err(Error::NotAuthorized);
         }
 
-        shared::events::emit_redacted(
+        emit_referral_event(
             &env,
-            Symbol::new(&env, "care_summary_requested"),
+            "care_summary_requested",
             referral_id,
-            &referral.patient_id,
-            (requesting_provider, information_needed_hash),
+            &(requesting_provider, information_needed_hash),
         );
 
         Ok(())

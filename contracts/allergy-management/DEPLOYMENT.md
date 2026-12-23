@@ -9,7 +9,7 @@ This guide provides step-by-step instructions for deploying the Allergy Manageme
 1. **Rust** (1.74.0 or later)
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 ```
 
 2. **Soroban CLI**
@@ -51,16 +51,16 @@ cargo build
 
 ```bash
 # Build for WASM target
-cargo build --release --target wasm32-unknown-unknown
+cargo build --release --target wasm32v1-none
 
 # Optimize the WASM binary
 soroban contract optimize \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_management.wasm
+  --wasm ../../target/wasm32v1-none/release/allergy_management.wasm
 ```
 
 The optimized WASM will be at:
 ```
-../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm
+../../target/wasm32v1-none/release/allergy_management.optimized.wasm
 ```
 
 ### 3. Using Makefile
@@ -98,7 +98,7 @@ make deploy-local
 
 # Or manually
 CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
   --source test \
   --network local)
 
@@ -174,7 +174,7 @@ make deploy-testnet
 
 # Or manually
 CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
   --source admin \
   --network testnet)
 
@@ -254,7 +254,7 @@ make deploy-mainnet
 
 # Or manually
 CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
   --source admin \
   --network mainnet)
 
@@ -290,7 +290,7 @@ Network: Mainnet
 Contract ID: $(cat .contract-id-mainnet)
 Admin Address: $(soroban keys address admin)
 Git Commit: $(git rev-parse HEAD)
-WASM Hash: $(sha256sum ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm)
+WASM Hash: $(sha256sum ../../target/wasm32v1-none/release/allergy_management.optimized.wasm)
 EOF
 ```
 
@@ -337,7 +337,7 @@ make deploy-testnet
 ```bash
 # Deploy new contract version
 NEW_CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_management.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_management.optimized.wasm \
   --source admin \
   --network mainnet)
 

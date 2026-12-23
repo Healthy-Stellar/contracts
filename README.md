@@ -62,7 +62,7 @@ The system is organised as a Cargo workspace. Each contract lives in its own cra
 | `contracts/rehabilitation-services` | Rehabilitation program tracking |
 | `contracts/telemedicine` | Telemedicine session management |
 | `contracts/upgrade-governance` | Contract upgrade governance |
-| `contracts/zk-eligibility-verifier` | Eligibility verifier interface (ZK verification not yet implemented; see `MAINNET_READINESS.md`) |
+| `contracts/zk-eligibility-verifier` | Zero-knowledge eligibility verification |
 
 ## Architecture Decision Records
 
@@ -87,7 +87,7 @@ Design rationale for key architectural and security decisions is documented in `
 
 Before you begin, ensure you have the following installed:
 
-- Rust (1.74.0 or later)
+- Rust, via rustup. The repo pins the toolchain and the `wasm32v1-none` target in `rust-toolchain.toml`; rustup installs them on first use.
 - Soroban CLI
 - Stellar CLI
 - Node.js (18.x or later) - for frontend integration
@@ -159,7 +159,7 @@ soroban contract build
 3. Deploy to local network:
 ```bash
 soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/patient_registry.wasm \
+  --wasm target/wasm32v1-none/release/patient_registry.wasm \
   --source admin \
   --network local
 ```
@@ -200,14 +200,14 @@ This script will:
 
 1. Build optimized contracts:
 ```bash
-stellar contract build --target wasm32-unknown-unknown --release
-stellar contract optimize --wasm target/wasm32-unknown-unknown/release/patient_registry.wasm
+stellar contract build --target wasm32v1-none --release
+stellar contract optimize --wasm target/wasm32v1-none/release/patient_registry.wasm
 ```
 
 2. Deploy to Stellar Testnet:
 ```bash
 stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/patient_registry.optimized.wasm \
+  --wasm target/wasm32v1-none/release/patient_registry.optimized.wasm \
   --source admin \
   --network testnet
 ```

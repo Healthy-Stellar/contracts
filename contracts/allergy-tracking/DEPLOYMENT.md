@@ -25,7 +25,7 @@ Before deploying, ensure you have:
 
 4. **WASM target**
    ```bash
-   rustup target add wasm32-unknown-unknown
+   rustup target add wasm32v1-none
    ```
 
 ## Environment Setup
@@ -94,10 +94,10 @@ cargo tarpaulin | grep "coverage"
 
 ```bash
 # Build for release
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # The WASM file will be at:
-# ../../target/wasm32-unknown-unknown/release/allergy_tracking.wasm
+# ../../target/wasm32v1-none/release/allergy_tracking.wasm
 ```
 
 ### 4. Optimize WASM
@@ -105,7 +105,7 @@ cargo build --target wasm32-unknown-unknown --release
 ```bash
 # Optimize the WASM binary
 soroban contract optimize \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.wasm
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.wasm
 
 # This creates: allergy_tracking.optimized.wasm
 ```
@@ -114,11 +114,11 @@ soroban contract optimize \
 
 ```bash
 # Check WASM size (should be < 100KB for optimal performance)
-ls -lh ../../target/wasm32-unknown-unknown/release/allergy_tracking.optimized.wasm
+ls -lh ../../target/wasm32v1-none/release/allergy_tracking.optimized.wasm
 
 # Inspect contract
 soroban contract inspect \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.optimized.wasm
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.optimized.wasm
 ```
 
 ## Deployment
@@ -128,7 +128,7 @@ soroban contract inspect \
 ```bash
 # Deploy to testnet
 CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.optimized.wasm \
   --source deployer \
   --network testnet)
 
@@ -145,7 +145,7 @@ echo $CONTRACT_ID > .contract-id-testnet
 
 # Deploy to mainnet
 CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.optimized.wasm \
   --source deployer \
   --network mainnet)
 
@@ -266,15 +266,15 @@ result = soroban.invoke_contract(
 
 ```bash
 # Build new version
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Optimize
 soroban contract optimize \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.wasm
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.wasm
 
 # Deploy new version (gets new contract ID)
 NEW_CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.optimized.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.optimized.wasm \
   --source deployer \
   --network testnet)
 ```

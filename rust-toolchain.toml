@@ -1,0 +1,12 @@
+# Pinned toolchain for building, testing and deploying the contracts.
+#
+# Contracts are built for `wasm32v1-none` (Rust >= 1.84). Do not use
+# `wasm32-unknown-unknown`: since Rust 1.82 it enables reference-types and
+# multi-value by default, which soroban-sdk reports as unsupported by the
+# Soroban Environment. The channel must also satisfy the highest
+# `rust-version` in Cargo.lock (currently 1.88 for the `time` crates).
+[toolchain]
+channel = "1.89.0"
+targets = ["wasm32v1-none"]
+components = ["rustfmt", "clippy"]
+profile = "minimal"

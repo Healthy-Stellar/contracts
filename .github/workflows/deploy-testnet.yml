@@ -65,9 +65,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.89.0
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -122,13 +122,13 @@ jobs:
             fi
             
             echo "Building $contract..."
-            cargo build --release --target wasm32-unknown-unknown --package "$contract" || {
+            cargo build --release --target wasm32v1-none --package "$contract" || {
               echo "Build failed for $contract"
               DEPLOYMENT_SUMMARY+="| $contract | ❌ Build Failed | - |\n"
               continue
             }
             
-            WASM_FILE="target/wasm32-unknown-unknown/release/${contract//-/_}.wasm"
+            WASM_FILE="target/wasm32v1-none/release/${contract//-/_}.wasm"
             
             if [ ! -f "$WASM_FILE" ]; then
               echo "WASM file not found: $WASM_FILE"

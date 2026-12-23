@@ -130,11 +130,11 @@ cd contracts/rehabilitation-services
 cargo test
 
 # Build WASM
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Deploy
 soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/rehabilitation_services.wasm \
+  --wasm target/wasm32v1-none/release/rehabilitation_services.wasm \
   --source therapist \
   --network testnet
 ```

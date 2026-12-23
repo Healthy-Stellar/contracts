@@ -12,7 +12,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo install --locked soroban-cli
 
 # Add WASM target
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32v1-none
 ```
 
 ## Quick Test
@@ -31,11 +31,11 @@ cargo test
 
 ```bash
 # Build WASM
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 
 # Optimize (optional)
 soroban contract optimize \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.wasm
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.wasm
 ```
 
 ## Quick Deploy (Testnet)
@@ -55,7 +55,7 @@ curl "https://friendbot.stellar.org?addr=$(soroban keys address deployer)"
 
 # Deploy
 CONTRACT_ID=$(soroban contract deploy \
-  --wasm ../../target/wasm32-unknown-unknown/release/allergy_tracking.wasm \
+  --wasm ../../target/wasm32v1-none/release/allergy_tracking.wasm \
   --source deployer \
   --network testnet)
 
@@ -216,7 +216,7 @@ cargo test
 ```bash
 # Update dependencies
 cargo update
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32v1-none --release
 ```
 
 ### Deployment Issues
