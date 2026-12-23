@@ -73,8 +73,9 @@ jobs:
             exit 1
           fi
 
-          # The manifest MUST have _status == "complete".
-          STATUS=$(python3 -c "import json, sys; d=json.load(open('$MANIFEST')); print(d.get('_status',''))")
+          # The manifest MUST have status == "complete" (schema: DEPLOYMENT.md,
+          # written by scripts/deploy_all.sh).
+          STATUS=$(jq -r '.status // ""' "$MANIFEST")
           # A scheduled run before the first deployment has nothing to extend:
           # skip quietly instead of failing (and alerting) every week.
           if [ "${{ github.event_name }}" = "schedule" ] && [ "$STATUS" = "not-yet-deployed" ]; then
@@ -83,7 +84,7 @@ jobs:
             exit 0
           fi
           if [ "$STATUS" != "complete" ]; then
-            echo "::error::Manifest '${MANIFEST}' exists but _status='${STATUS}' (expected 'complete')."
+            echo "::error::Manifest '${MANIFEST}' exists but status='${STATUS}' (expected 'complete')."
             echo "  Either the deployment did not finish, or contracts are not yet deployed."
             echo "  Check MAINNET_READINESS.md for the current deployment state."
             exit 1
@@ -124,17 +125,11 @@ jobs:
           NETWORK: ${{ needs.ttl-monitoring.outputs.network }}
           LEDGERS_TO_EXTEND: ${{ github.event.inputs.ledgers_to_extend || '2000000' }}
         run: |
-          export MANIFEST="deployments/${NETWORK}.json"
-
-          # Extract contract IDs - skip metadata keys that start with "_".
-          CONTRACT_IDS=$(python3 - <<'EOF'
-          import json, sys, os
-          with open(os.environ["MANIFEST"]) as f:
-              d = json.load(f)
-          ids = [v for k, v in d.items() if not k.startswith("_") and v]
-          print("\n".join(ids))
-          EOF
-          )
+          # Extract .contracts[].contract_id with the same parser that
+          # scripts/extend-ttls.sh uses (checked in CI against a fixture).
+          CONTRACT_IDS=$(./scripts/extend-ttls.sh \
+            --manifest "deployments/${NETWORK}.json" \
+            --list-ids)
 
           if [ -z "$CONTRACT_IDS" ]; then
             echo "No contract IDs found in manifest — nothing to extend."
