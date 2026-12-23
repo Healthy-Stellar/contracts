@@ -1,0 +1,23 @@
+{
+  "network": "testnet",
+  "deployed_at": "2026-01-01T00:00:00Z",
+  "git_sha": "abc1234",
+  "status": "complete",
+  "contracts": {
+    "access-control": {
+      "contract_id": "CMDJDKGJBGHFHLJHGBDMOLPAPKJIBCLMFMPDLEBLCHDPOCPOPDMPAPCD",
+      "wasm_hash": "0000000000000000000000000000000000000000000000000000000000000001",
+      "git_sha": "abc1234"
+    },
+    "prior-authorization": {
+      "contract_id": "CAHOEDOGBKHMMPBKPJDLHMMJFJKICAMINHLKGEGLNIHNPOPMMMNDAAAM",
+      "wasm_hash": "0000000000000000000000000000000000000000000000000000000000000002",
+      "git_sha": "abc1234"
+    },
+    "governance-voting": {
+      "contract_id": "CGLDDHOLCNBMAIKPNIOEILMHINGPKCFDCFPHGLEGFPOFCPDNNJGLKMLL",
+      "wasm_hash": "0000000000000000000000000000000000000000000000000000000000000003",
+      "git_sha": "abc1234"
+    }
+  }
+}

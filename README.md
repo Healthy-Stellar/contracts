@@ -228,12 +228,14 @@ Current testnet contract IDs are recorded in `deployments/testnet.json`:
 
 ```json
 {
-  "_network": "testnet",
-  "_status": "COMPLETE",
-  "provider-registry": "CXXXXXX...",
-  "patient-registry": "CXXXXXX...",
-  "referral": "CXXXXXX...",
-  "lab-management": "CXXXXXX..."
+  "network": "testnet",
+  "deployed_at": "2026-01-01T00:00:00Z",
+  "git_sha": "abc1234",
+  "status": "complete",
+  "contracts": {
+    "provider-registry": { "contract_id": "CXXXXXX...", "wasm_hash": "...", "git_sha": "abc1234" },
+    "patient-registry": { "contract_id": "CXXXXXX...", "wasm_hash": "...", "git_sha": "abc1234" }
+  }
 }
 ```
 

@@ -10,6 +10,9 @@ DRY_RUN=false
 SKIP_BUILD=false
 SKIP_OPTIMIZE=false
 SKIP_INIT=false
+FORCE=false
+CHECK_CONTRACTS_ONLY=false
+LIST_CONTRACTS_ONLY=false
 CLI_BIN="${CLI_BIN:-stellar}"
 TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/wasm32-unknown-unknown/release}"
 MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
@@ -27,13 +30,21 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Deploy all Healthy Stellar contracts in dependency order and write
-deployments/<network>.json.
+deployments/<network>.json (schema documented in DEPLOYMENT.md).
+
+A rerun resumes from the existing manifest: contracts whose contract_id is
+recorded and whose WASM hash is unchanged are skipped and keep their IDs.
 
 Options:
   --network <name>           Stellar network name (default: testnet)
   --identity <name>          Stellar CLI source identity (default: STELLAR_IDENTITY or default)
   --admin-address <address>  Admin address for initialize calls
-  --dry-run                  Print the deployment plan without building or submitting txs
+  --dry-run                  Print the deployment plan without building, submitting txs
+                             or writing the manifest
+  --force                    Ignore the existing manifest and redeploy every contract
+                             (the old manifest is backed up first)
+  --check-contracts          Only check CONTRACTS/EXCLUDED against cargo metadata, then exit
+  --list-contracts           Print the CONTRACTS list in deployment order, then exit
   --skip-build               Use existing WASM artifacts
   --skip-optimize            Skip WASM optimization step
   --skip-init                Deprecated no-op: contracts configure themselves in __constructor
@@ -72,6 +83,18 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN=true
             shift
             ;;
+        --force)
+            FORCE=true
+            shift
+            ;;
+        --check-contracts)
+            CHECK_CONTRACTS_ONLY=true
+            shift
+            ;;
+        --list-contracts)
+            LIST_CONTRACTS_ONLY=true
+            shift
+            ;;
         --skip-build)
             SKIP_BUILD=true
             shift
@@ -100,14 +123,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Workspace crates with a `cdylib` target, in dependency order. Every entry
+# must be a deployable contract: library-only crates (ttl-config, shared) do
+# not produce a WASM and must not be listed. validate_contract_list checks
+# this list against `cargo metadata` on every run.
 CONTRACTS=(
-    ttl-config
-    shared
     access-control
     provider-registry
     doctor-registry
     hospital-registry
+    Contracts
     insurer-registry
+    prior-authorization
     patient-registry
     health-records
     zk-eligibility
@@ -137,8 +164,18 @@ CONTRACTS=(
     medical-device-tracking
     telemedicine
     financial-records
+    scholarship-fund
+    liquidity-pool
+    nft-badges
+    governance-voting
     multisig-governance
     upgrade-governance
+)
+
+# Workspace `cdylib` crates that are deliberately not deployed, as
+# "<crate>|<reason>" entries. A cdylib crate that is in neither CONTRACTS nor
+# EXCLUDED fails validate_contract_list.
+EXCLUDED=(
 )
 
 log() {
@@ -150,14 +187,14 @@ die() {
     exit 1
 }
 
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
 wasm_path_for() {
     local contract="$1"
     local wasm_name="${contract//-/_}.wasm"
     printf '%s/%s' "$TARGET_DIR" "$wasm_name"
-}
-
-json_escape() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
 compute_wasm_hash() {
@@ -169,64 +206,132 @@ compute_wasm_hash() {
     fi
 }
 
-# Each manifest entry is a group of four values:
-#   <contract> <contract_id> <deployed_wasm_path> <optimized:true|false>
-# wasm_hash is computed from the file that was actually uploaded, so it
-# matches the code hash on the ledger.
+in_list() {
+    local needle="$1"
+    shift
+    local item
+    for item in "$@"; do
+        [[ "$item" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+# Check CONTRACTS and EXCLUDED against the workspace's cdylib crates:
+# - every CONTRACTS entry is a workspace crate with a cdylib target;
+# - no crate is listed twice;
+# - every workspace cdylib crate is either deployed or explicitly excluded.
+validate_contract_list() {
+    require_cmd cargo
+    require_cmd jq
+
+    local metadata
+    metadata="$(cargo metadata --no-deps --format-version 1 --manifest-path "${REPO_ROOT}/Cargo.toml")" \
+        || die "cargo metadata failed"
+
+    local -a workspace_crates=()
+    local -a cdylib_crates=()
+    mapfile -t workspace_crates < <(jq -r '.packages[].name' <<<"$metadata" | sort -u)
+    mapfile -t cdylib_crates < <(
+        jq -r '.packages[]
+            | select(any(.targets[]; any(.kind[]; . == "cdylib")))
+            | .name' <<<"$metadata" | sort -u
+    )
+
+    local -a excluded_names=()
+    local entry
+    for entry in ${EXCLUDED[@]+"${EXCLUDED[@]}"}; do
+        [[ "$entry" == *"|"?* ]] || { log "EXCLUDED entry '${entry}' has no reason (expected '<crate>|<reason>')"; return 1; }
+        excluded_names+=("${entry%%|*}")
+    done
+
+    local errors=0
+    local -A seen=()
+    local contract
+    for contract in "${CONTRACTS[@]}" ${excluded_names[@]+"${excluded_names[@]}"}; do
+        if [[ -n "${seen[$contract]:-}" ]]; then
+            log "'${contract}' is listed more than once in CONTRACTS/EXCLUDED"
+            errors=$((errors + 1))
+        fi
+        seen[$contract]=1
+
+        if ! in_list "$contract" "${workspace_crates[@]}"; then
+            log "'${contract}' is not a workspace crate"
+            errors=$((errors + 1))
+        elif ! in_list "$contract" ${cdylib_crates[@]+"${cdylib_crates[@]}"}; then
+            log "'${contract}' is not a cdylib crate (library crates produce no WASM to deploy)"
+            errors=$((errors + 1))
+        fi
+    done
+
+    local crate
+    for crate in ${cdylib_crates[@]+"${cdylib_crates[@]}"}; do
+        if [[ -z "${seen[$crate]:-}" ]]; then
+            log "workspace cdylib crate '${crate}' is in neither CONTRACTS nor EXCLUDED"
+            errors=$((errors + 1))
+        fi
+    done
+
+    if [[ $errors -gt 0 ]]; then
+        log "contract list check failed with ${errors} problem(s)"
+        return 1
+    fi
+    log "contract list check passed: ${#CONTRACTS[@]} deployed, ${#excluded_names[@]} excluded"
+}
+
+# Load the contracts recorded in an existing manifest (a JSON object keyed by
+# crate name), or an empty object if there is none.
+load_existing_contracts() {
+    local manifest="$1"
+    if [[ ! -f "$manifest" ]]; then
+        printf '{}'
+        return
+    fi
+    jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 \
+        || die "existing manifest is not valid JSON: ${manifest} (rerun with --force to start over)"
+    jq -c '.contracts // {} | if type == "object" then . else {} end' "$manifest"
+}
+
+recorded_field() {
+    local contract="$1"
+    local field="$2"
+    jq -r --arg c "$contract" --arg f "$field" '.[$c][$f] // empty' <<<"$CONTRACTS_JSON"
+}
+
+record_contract() {
+    local contract="$1"
+    local contract_id="$2"
+    local wasm_hash="$3"
+    local git_sha="$4"
+    CONTRACTS_JSON="$(jq -c \
+        --arg c "$contract" \
+        --arg id "$contract_id" \
+        --arg hash "$wasm_hash" \
+        --arg sha "$git_sha" \
+        '.[$c] = {contract_id: $id, wasm_hash: $hash, git_sha: $sha}' <<<"$CONTRACTS_JSON")"
+}
+
+# Write the manifest atomically: render to a temporary file in the same
+# directory, then mv it into place so an interrupted run never leaves a
+# truncated manifest behind.
 write_manifest() {
     local manifest="$1"
     local status="$2"
-    shift 2
-    local -a contracts=("$@")
+    local tmp
+    tmp="$(mktemp "${manifest}.tmp.XXXXXX")"
 
-    {
-        printf '{\n'
-        printf '  "network": "%s",\n' "$(json_escape "$NETWORK")"
-        printf '  "deployed_at": "%s",\n' "$(json_escape "$DEPLOYMENT_TIMESTAMP")"
-        printf '  "git_sha": "%s",\n' "$(json_escape "$GIT_SHA")"
-        printf '  "status": "%s",\n' "$(json_escape "$status")"
-        printf '  "cli_version": "%s",\n' "$(json_escape "$CLI_VERSION")"
-        printf '  "contracts": {\n'
+    if ! jq -n \
+        --arg network "$NETWORK" \
+        --arg deployed_at "$DEPLOYED_AT" \
+        --arg git_sha "$GIT_SHA" \
+        --arg status "$status" \
+        --argjson contracts "$CONTRACTS_JSON" \
+        '{network: $network, deployed_at: $deployed_at, git_sha: $git_sha, status: $status, contracts: $contracts}' \
+        > "$tmp"; then
+        rm -f "$tmp"
+        die "failed to render manifest ${manifest}"
+    fi
 
-        local first=true
-        local i=0
-        while [[ $i -lt ${#contracts[@]} ]]; do
-            local contract="${contracts[$i]}"
-            local contract_id="${contracts[$((i+1))]}"
-            local wasm_path="${contracts[$((i+2))]}"
-            local optimized="${contracts[$((i+3))]}"
-            local wasm_hash
-            wasm_hash="$(compute_wasm_hash "$wasm_path")"
-
-            if [[ "$first" == true ]]; then
-                first=false
-            else
-                printf ',\n'
-            fi
-
-            printf '    "%s": {\n' "$(json_escape "$contract")"
-            printf '      "contract_id": "%s",\n' "$(json_escape "$contract_id")"
-            printf '      "wasm_hash": "%s",\n' "$(json_escape "$wasm_hash")"
-            printf '      "wasm_file": "%s",\n' "$(json_escape "$(basename "$wasm_path")")"
-            printf '      "optimized": %s,\n' "$optimized"
-            printf '      "git_sha": "%s"\n' "$(json_escape "$GIT_SHA")"
-            printf '    }'
-
-            i=$((i + 4))
-        done
-
-        printf '\n  }\n'
-        printf '}\n'
-    } > "$manifest"
-}
-
-contract_already_deployed() {
-    local contract="$1"
-    local manifest="$2"
-
-    # Check if contract ID exists in manifest
-    grep -q "\"${contract}\"" "$manifest" 2>/dev/null && \
-    grep -q '^[A-Z][A-Z0-9]*' "$manifest" 2>/dev/null
+    mv -f "$tmp" "$manifest"
 }
 
 # Produce an up-to-date <name>.optimized.wasm next to <name>.wasm.
@@ -261,20 +366,6 @@ deploy_contract() {
     local contract="$1"
     local wasm_path
     wasm_path="$(wasm_path_for "$contract")"
-
-    DEPLOYED_ID=""
-    DEPLOYED_WASM="$wasm_path"
-    DEPLOYED_OPTIMIZED=false
-
-    if [[ "$DRY_RUN" == true ]]; then
-        if [[ "$SKIP_OPTIMIZE" == false ]]; then
-            DEPLOYED_WASM="${wasm_path%.wasm}.optimized.wasm"
-            DEPLOYED_OPTIMIZED=true
-        fi
-        log "would deploy ${contract} from ${DEPLOYED_WASM}"
-        DEPLOYED_ID="DRY_RUN_${contract//-/_}"
-        return
-    fi
 
     [[ -f "$wasm_path" ]] || die "missing WASM for ${contract}: ${wasm_path}"
 
@@ -320,26 +411,95 @@ deploy_contract() {
 }
 
 cd "$REPO_ROOT"
+
+if [[ "$LIST_CONTRACTS_ONLY" == true ]]; then
+    printf '%s\n' "${CONTRACTS[@]}"
+    exit 0
+fi
+
+# Always check the list, including in --dry-run, so library crates or
+# forgotten cdylib crates are reported before anything is built or submitted.
+validate_contract_list || die "CONTRACTS does not match the workspace cdylib crates"
+
+if [[ "$CHECK_CONTRACTS_ONLY" == true ]]; then
+    exit 0
+fi
+
 mkdir -p "$MANIFEST_DIR"
 MANIFEST="${MANIFEST_DIR}/${NETWORK}.json"
 MANIFEST_SIG="${MANIFEST_DIR}/${NETWORK}.json.sig"
+
+if [[ "$FORCE" == true ]]; then
+    CONTRACTS_JSON='{}'
+    DEPLOYED_AT="$DEPLOYMENT_TIMESTAMP"
+    if [[ -f "$MANIFEST" && "$DRY_RUN" == false ]]; then
+        backup="${MANIFEST}.bak.$(date -u +'%Y%m%dT%H%M%SZ')"
+        cp -p "$MANIFEST" "$backup"
+        log "--force: backed up existing manifest to ${backup}"
+    fi
+else
+    CONTRACTS_JSON="$(load_existing_contracts "$MANIFEST")"
+    DEPLOYED_AT="$(jq -r '.deployed_at // empty' "$MANIFEST" 2>/dev/null || true)"
+    if [[ -z "$DEPLOYED_AT" || "$CONTRACTS_JSON" == '{}' ]]; then
+        DEPLOYED_AT="$DEPLOYMENT_TIMESTAMP"
+    fi
+    recorded_count="$(jq 'length' <<<"$CONTRACTS_JSON")"
+    if [[ "$recorded_count" -gt 0 ]]; then
+        log "resuming from ${MANIFEST} (${recorded_count} contract(s) recorded)"
+    fi
+fi
 
 if [[ "$DRY_RUN" == false && "$SKIP_BUILD" == false ]]; then
     log "building workspace WASM artifacts"
     cargo build --target wasm32-unknown-unknown --release --workspace
 fi
 
-CLI_VERSION="$("$CLI_BIN" --version 2>/dev/null | head -n1 || true)"
-[[ -n "$CLI_VERSION" ]] || CLI_VERSION="unknown"
+log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN} force=${FORCE}"
 
-log "network=${NETWORK} identity=${IDENTITY} dry_run=${DRY_RUN} cli=${CLI_VERSION}"
-write_manifest "$MANIFEST" "in_progress"
-
-RESULTS=()
+# The manifest is marked in_progress only once a contract is actually about to
+# be deployed, so a rerun that deploys nothing (or stops on a changed WASM
+# hash) leaves a complete manifest complete.
+MARKED_IN_PROGRESS=false
+DEPLOYED_COUNT=0
+SKIPPED_COUNT=0
 for contract in "${CONTRACTS[@]}"; do
-    deploy_contract "$contract"
-    RESULTS+=("$contract" "$DEPLOYED_ID" "$DEPLOYED_WASM" "$DEPLOYED_OPTIMIZED")
-    write_manifest "$MANIFEST" "in_progress" "${RESULTS[@]}"
+    wasm_path="$(wasm_path_for "$contract")"
+    wasm_hash="$(compute_wasm_hash "$wasm_path")"
+    recorded_id="$(recorded_field "$contract" contract_id)"
+    recorded_hash="$(recorded_field "$contract" wasm_hash)"
+
+    if [[ -n "$recorded_id" ]]; then
+        if [[ -n "$wasm_hash" && "$recorded_hash" == "$wasm_hash" ]]; then
+            log "skipping ${contract}: already deployed as ${recorded_id} with unchanged WASM"
+            SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+            continue
+        fi
+        if [[ "$DRY_RUN" == true && -z "$wasm_hash" ]]; then
+            log "would skip ${contract} if its built WASM matches recorded hash ${recorded_hash} (${recorded_id})"
+            SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+            continue
+        fi
+        die "${contract} is recorded as ${recorded_id} but its WASM hash changed (${recorded_hash:-none} -> ${wasm_hash:-missing}); upgrade it through upgrade-governance, or rerun with --force to redeploy everything"
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log "would deploy ${contract} from ${wasm_path}"
+        DEPLOYED_COUNT=$((DEPLOYED_COUNT + 1))
+        continue
+    fi
+
+    if [[ "$MARKED_IN_PROGRESS" == false ]]; then
+        write_manifest "$MANIFEST" "in_progress"
+        MARKED_IN_PROGRESS=true
+    fi
+
+    contract_id="$(deploy_contract "$contract")"
+    contract_id="$(printf '%s' "$contract_id" | tail -n 1 | tr -d '[:space:]')"
+    [[ -n "$contract_id" ]] || die "deploy of ${contract} returned no contract ID"
+
+    record_contract "$contract" "$contract_id" "$wasm_hash" "$GIT_SHA"
+    write_manifest "$MANIFEST" "in_progress"
+    DEPLOYED_COUNT=$((DEPLOYED_COUNT + 1))
 done
 
 # doctor-registry is consulted by provider-registry / actor_verification for
@@ -349,5 +509,10 @@ done
 # DEPLOY_CONSTRUCTOR_ARGS_DOCTOR_REGISTRY and
 # DEPLOY_CONSTRUCTOR_ARGS_REHABILITATION_SERVICES respectively.
 
-write_manifest "$MANIFEST" "COMPLETE" "${RESULTS[@]}"
-log "deployment complete: ${MANIFEST}"
+if [[ "$DRY_RUN" == true ]]; then
+    log "dry run: would deploy ${DEPLOYED_COUNT}, skip ${SKIPPED_COUNT}; manifest not written"
+    exit 0
+fi
+
+write_manifest "$MANIFEST" "complete"
+log "deployment complete: ${MANIFEST} (deployed ${DEPLOYED_COUNT}, skipped ${SKIPPED_COUNT})"
