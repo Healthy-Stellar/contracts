@@ -103,6 +103,23 @@ pub struct AllergyManagement;
 
 #[contractimpl]
 impl AllergyManagement {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     /// Configure the contract with an admin address and the registry addresses
     /// it depends on.
     ///
@@ -390,26 +407,6 @@ impl AllergyManagement {
         Ok(())
     }
 
-    /// Check whether a drug interacts with any of a patient's active allergies
-    pub fn check_drug_allergy_interaction(
-        env: Env,
-        patient_id: Address,
-        drug_name: String,
-    ) -> Result<bool, Error> {
-        ttl_config::extend_instance_ttl(&env);
-        let allergy_ids = storage::get_patient_allergies(&env, &patient_id);
-        for allergy_id in allergy_ids.iter() {
-            if let Ok(allergy) = storage::get_allergy(&env, allergy_id) {
-                if allergy.status == AllergyStatus::Active
-                    && allergy.allergen == drug_name
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Get all active allergies for a patient
     pub fn get_active_allergies(
         env: Env,
@@ -464,42 +461,6 @@ impl AllergyManagement {
             return Err(Error::AccessDenied);
         }
         Ok(allergy)
-    }
-
-    /// Grant a provider access to a patient's allergy records
-    pub fn grant_access(
-        env: Env,
-        patient_id: Address,
-        provider_id: Address,
-    ) -> Result<(), Error> {
-        ttl_config::extend_instance_ttl(&env);
-        patient_id.require_auth();
-        storage::grant_access(&env, &patient_id, &provider_id);
-        AccessGranted {
-            version: EVENT_VERSION,
-            patient_id,
-            provider_id,
-        }
-        .publish(&env);
-        Ok(())
-    }
-
-    /// Revoke a provider's access to a patient's allergy records
-    pub fn revoke_access(
-        env: Env,
-        patient_id: Address,
-        provider_id: Address,
-    ) -> Result<(), Error> {
-        ttl_config::extend_instance_ttl(&env);
-        patient_id.require_auth();
-        storage::revoke_access(&env, &patient_id, &provider_id);
-        AccessRevoked {
-            version: EVENT_VERSION,
-            patient_id,
-            provider_id,
-        }
-        .publish(&env);
-        Ok(())
     }
 
     /// Deregister a patient, marking all allergies as deleted and clearing access grants

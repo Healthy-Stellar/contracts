@@ -29,9 +29,13 @@
 //! encrypted-envelope pattern. `flag_critical_value` emits only
 //! `(order_id, test_code_hash, severity_class)` and notifies the ordering provider off-chain.
 
+mod types;
+
 use soroban_sdk::{
-    Address, BytesN, Env, String, Symbol, Vec, contract, contracterror, contractimpl, contracttype, vec, IntoVal,
+    Address, BytesN, Env, String, Symbol, Vec, contract, contracterror, contractimpl, vec, IntoVal,
 };
+
+use types::{AmendmentRecord, DataKey, LabOrder, LabOrderStatus, OrderRequest, TestResult};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -47,87 +51,28 @@ pub enum Error {
     InvalidStatus = 6,
 }
 
-/// Explicit lifecycle for a lab order.
-///
-/// `Ordered -> Assigned -> Completed -> Amended`, with `QcFailed` recording a
-/// failed quality-control run instead of reverting the submission.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LabOrderStatus {
-    Ordered = 0,
-    Assigned = 1,
-    Completed = 2,
-    Amended = 3,
-    QcFailed = 4,
-}
-
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct TestResult {
-    pub test_code: String,
-    pub test_name: String,
-    pub value: String,
-    pub unit: String,
-    pub reference_range: String,
-    pub is_abnormal: bool,
-    pub abnormal_flag: Option<Symbol>,
-}
-
-/// A single amendment to a completed lab result, retained for audit.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct AmendmentRecord {
-    pub previous_hash: BytesN<32>,
-    pub new_hash: BytesN<32>,
-    pub reason: String,
-    pub amended_by: Address,
-}
-
-#[contracttype]
-pub struct LabOrder {
-    pub provider_id: Address,
-    pub patient_id: Address,
-    pub lab_id: Option<Address>,
-    pub test_panel: Vec<String>,
-    pub status: LabOrderStatus,
-    pub results_hash: Option<BytesN<32>>,
-    pub quality_control_passed: bool,
-}
-
-#[contracttype]
-pub struct OrderRequest {
-    pub test_panel: Vec<String>,
-    pub priority: Symbol,
-    pub clinical_info_hash: BytesN<32>,
-    pub fasting_required: bool,
-    pub collection_date: Option<u64>,
-}
-
-/// Typed storage keys.
-///
-/// `LabOrder(u64)` stores the full 64-bit order ID as part of the key so that
-/// no truncation to u32 can ever occur, regardless of how large the counter
-/// grows.  The monotonic counter itself lives in instance storage under
-/// `LabCounter`.
-#[contracttype]
-pub enum DataKey {
-    /// Per-order persistent storage: DataKey::LabOrder(order_id) -> LabOrder
-    LabOrder(u64),
-    /// Monotonic counter in instance storage.
-    LabCounter,
-    /// Provider registry contract address
-    ProviderRegistry,
-    /// Contract admin address
-    Admin,
-    /// Amendment history: DataKey::Amendments(order_id) -> Vec<AmendmentRecord>
-    Amendments(u64),
-}
-
 #[contract]
 pub struct LabManagementContract;
 
 #[contractimpl]
 impl LabManagementContract {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     /// Runs atomically as part of contract creation, so the deployer binds the
     /// provider registry address and no front-running `initialize` call is possible.
     /// The `admin` is stored so it can later rotate the provider registry.
@@ -166,12 +111,12 @@ impl LabManagementContract {
         }
     }
 
-    /// Validates QC check results before any state mutations occur.
-    /// Returns Ok if validation passes, Err if validation fails.
-    fn validate_qc_results(qc_passed: bool, results_summary: &Vec<TestResult>) -> Result<(), Error> {
-        if !qc_passed {
-            return Err(Error::QCFieldFailed);
-        }
+    /// Validates the shape of a QC submission before any state mutations occur.
+    ///
+    /// A failed QC run is *not* an error: it is recorded on the order as
+    /// `LabOrderStatus::QcFailed` so the failure is auditable. Only a missing
+    /// results summary is rejected here.
+    fn validate_qc_results(results_summary: &Vec<TestResult>) -> Result<(), Error> {
         if results_summary.is_empty() {
             return Err(Error::NotFound);
         }
@@ -219,15 +164,18 @@ impl LabManagementContract {
         env.storage()
             .persistent()
             .set(&DataKey::LabOrder(id), &order);
+        ttl_config::extend_critical_ttl(&env, &DataKey::LabOrder(id));
         Ok(id)
     }
 
     pub fn assign_lab(env: Env, order_id: u64, lab_id: Address, _eta: u64) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
+        let order_key = DataKey::LabOrder(order_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &order_key);
         let mut order: LabOrder = env
             .storage()
             .persistent()
-            .get(&DataKey::LabOrder(order_id))
+            .get(&order_key)
             .ok_or(Error::NotFound)?;
         order.provider_id.require_auth();
 
@@ -239,9 +187,8 @@ impl LabManagementContract {
 
         order.lab_id = Some(lab_id);
         order.status = LabOrderStatus::Assigned;
-        env.storage()
-            .persistent()
-            .set(&DataKey::LabOrder(order_id), &order);
+        env.storage().persistent().set(&order_key, &order);
+        ttl_config::extend_critical_ttl(&env, &order_key);
         Ok(())
     }
 
@@ -259,10 +206,12 @@ impl LabManagementContract {
         // VALIDATION PHASE: All validations must pass before any storage writes.
 
         // 1. Verify order exists.
+        let order_key = DataKey::LabOrder(order_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &order_key);
         let mut order: LabOrder = env
             .storage()
             .persistent()
-            .get(&DataKey::LabOrder(order_id))
+            .get(&order_key)
             .ok_or(Error::NotFound)?;
 
         // 2. Verify the caller is the assigned lab.
@@ -277,16 +226,158 @@ impl LabManagementContract {
         }
 
         // 4. Perform QC validation (BEFORE any mutations).
-        Self::validate_qc_results(qc_passed, &results_summary)?;
+        Self::validate_qc_results(&results_summary)?;
 
         // MUTATION PHASE: All state changes after validations have passed.
 
         order.results_hash = Some(results_hash.clone());
         order.quality_control_passed = qc_passed;
-        order.status = LabOrderStatus::Completed;
+        order.status = if qc_passed {
+            LabOrderStatus::Completed
+        } else {
+            LabOrderStatus::QcFailed
+        };
 
         // PHI-safe event: only the order id and the results hash are emitted.
         // No patient address topic and no result values. Actual results are
-        // deliv
+        // delivered off-chain via the encrypted-envelope pattern.
+        env.events().publish(
+            (Symbol::new(&env, "results_submitted"), order_id),
+            results_hash,
+        );
 
-/* … truncated 566 chars — edit only what you need near the top … */
+        env.storage()
+            .persistent()
+            .set(&DataKey::LabOrder(order_id), &order);
+        Ok(())
+    }
+
+    /// Amends the results of a completed (or already amended) order, appending
+    /// an immutable `AmendmentRecord` to the order's audit history.
+    pub fn amend_results(
+        env: Env,
+        order_id: u64,
+        lab_id: Address,
+        new_hash: BytesN<32>,
+        reason: String,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        lab_id.require_auth();
+
+        let mut order: LabOrder = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LabOrder(order_id))
+            .ok_or(Error::NotFound)?;
+
+        if order.lab_id != Some(lab_id.clone()) {
+            return Err(Error::Unauthorized);
+        }
+
+        // Only completed/amended results may be amended.
+        match order.status {
+            LabOrderStatus::Completed | LabOrderStatus::Amended => {}
+            _ => return Err(Error::InvalidStatus),
+        }
+
+        let previous_hash = order.results_hash.clone().ok_or(Error::InvalidStatus)?;
+
+        let record = AmendmentRecord {
+            previous_hash,
+            new_hash: new_hash.clone(),
+            reason,
+            amended_by: lab_id,
+        };
+
+        let mut history: Vec<AmendmentRecord> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Amendments(order_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        history.push_back(record);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Amendments(order_id), &history);
+
+        order.results_hash = Some(new_hash.clone());
+        order.status = LabOrderStatus::Amended;
+        env.storage()
+            .persistent()
+            .set(&DataKey::LabOrder(order_id), &order);
+
+        // PHI-safe event: only the order id and the new results hash.
+        env.events().publish(
+            (Symbol::new(&env, "results_amended"), order_id),
+            new_hash,
+        );
+        Ok(())
+    }
+
+    /// Flags a critical value on an assigned order.
+    ///
+    /// Emits a PHI-safe event carrying only `(order_id, test_code_hash,
+    /// severity_class)`; the ordering provider is notified off-chain.
+    pub fn flag_critical_value(
+        env: Env,
+        order_id: u64,
+        lab_id: Address,
+        test_code_hash: BytesN<32>,
+        severity_class: Symbol,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        lab_id.require_auth();
+
+        let order: LabOrder = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LabOrder(order_id))
+            .ok_or(Error::NotFound)?;
+
+        if order.lab_id != Some(lab_id) {
+            return Err(Error::Unauthorized);
+        }
+
+        match order.status {
+            LabOrderStatus::Assigned
+            | LabOrderStatus::Completed
+            | LabOrderStatus::Amended
+            | LabOrderStatus::QcFailed => {}
+            LabOrderStatus::Ordered => return Err(Error::InvalidStatus),
+        }
+
+        // PHI-safe event: no patient address topic and no result values.
+        env.events().publish(
+            (Symbol::new(&env, "critical_value"), order_id),
+            (test_code_hash, severity_class),
+        );
+        Ok(())
+    }
+
+    /// Returns the full order to the ordering provider, the assigned lab, or
+    /// the patient.
+    pub fn get_order(env: Env, caller: Address, order_id: u64) -> Result<LabOrder, Error> {
+        caller.require_auth();
+
+        let order: LabOrder = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LabOrder(order_id))
+            .ok_or(Error::NotFound)?;
+
+        let authorized = caller == order.provider_id
+            || caller == order.patient_id
+            || order.lab_id.as_ref() == Some(&caller);
+        if !authorized {
+            return Err(Error::Unauthorized);
+        }
+
+        Ok(order)
+    }
+
+    /// Returns only the lifecycle status of an order, with the same access
+    /// check as `get_order`.
+    pub fn get_order_status(env: Env, caller: Address, order_id: u64) -> Result<LabOrderStatus, Error> {
+        let order = Self::get_order(env, caller, order_id)?;
+        Ok(order.status)
+    }
+}

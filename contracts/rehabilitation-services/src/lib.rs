@@ -275,6 +275,8 @@ pub enum DataKey {
     FunctionalOutcomes(u64),
     AuthorizationCounter,
     Authorization(u64),
+    /// auth_id -> Address of the payer that decided the authorization.
+    AuthorizationPayer(u64),
     ProgressNotes(u64),
     Discharge(u64),
     /// Auto-increment counter for measurable goals.
@@ -395,6 +397,23 @@ pub struct RehabilitationServicesContract;
 
 #[contractimpl]
 impl RehabilitationServicesContract {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().persistent().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().persistent().get(&DataKey::Admin), &admin)
+    }
+
     /// Initialize the contract with an admin and the provider-registry contract address.
     pub fn __constructor(env: Env, admin: Address, provider_registry: Address) {
         env.storage().persistent().set(&DataKey::Admin, &admin);
@@ -1172,7 +1191,7 @@ impl RehabilitationServicesContract {
 
         let discharge = DischargeRecord {
             discharge_date,
-            discharge_reason,
+            discharge_reason: discharge_reason.clone(),
             goals_met,
             final_outcomes_hash,
             home_exercise_program_hash,

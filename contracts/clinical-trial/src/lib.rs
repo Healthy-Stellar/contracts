@@ -194,6 +194,23 @@ pub struct ClinicalTrialContract;
 
 #[contractimpl]
 impl ClinicalTrialContract {
+    /// Propose transferring admin to `new_admin`. The new admin must call `accept_admin` within 24 hours.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::propose(&env, env.storage().instance().get(&DataKey::Admin), &admin, &new_admin)
+    }
+
+    /// Accept a pending admin rotation. Caller must be the address named by `propose_admin`.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::accept(&env, &new_admin)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        Ok(())
+    }
+
+    /// Cancel a pending admin rotation. Only the current admin may cancel.
+    pub fn cancel_admin(env: Env, admin: Address) -> Result<(), shared::admin::AdminRotationError> {
+        shared::admin::cancel(&env, env.storage().instance().get(&DataKey::Admin), &admin)
+    }
+
     /// Initialize the contract with an admin address and the patient registry.
     ///
     /// Runs atomically as part of contract creation and cannot be called again,
@@ -251,6 +268,7 @@ impl ClinicalTrialContract {
 
         // Store trial record
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         // Emit event
         TrialRegistered {
@@ -292,6 +310,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_criteria(&env, &criteria);
+        ttl_config::extend_critical_ttl(&env, &DataKey::EligibilityCriteria(trial_record_id));
 
         Ok(())
     }
@@ -347,7 +366,7 @@ impl ClinicalTrialContract {
 
         // Populate disqualifying_factors from failed inclusion and matched exclusion rules
         for (i, artifact) in evaluation_artifacts.iter().enumerate() {
-            if i < criteria.inclusion_criteria.len() {
+            if (i as u32) < criteria.inclusion_criteria.len() {
                 // Inclusion rule
                 if !artifact.passed {
                     disqualifying_factors.push_back(artifact.explanation.clone());
@@ -430,12 +449,14 @@ impl ClinicalTrialContract {
 
         // Store enrollment record
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
         storage::add_trial_enrollment(&env, trial_record_id, enrollment_id);
         storage::add_patient_enrollment(&env, &patient_id, enrollment_id);
 
         // Update trial enrollment count
         trial.current_enrollment += 1;
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         // Emit event
         ParticipantEnrolled {
@@ -465,6 +486,7 @@ impl ClinicalTrialContract {
         }
 
         storage::set_consent_version(&env, trial_record_id, &consent_hash);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ConsentVersion(trial_record_id));
         Ok(())
     }
 
@@ -518,6 +540,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_study_visit(&env, &visit);
+        ttl_config::extend_critical_ttl(&env, &DataKey::StudyVisit(enrollment_id, visit_number));
 
         Ok(())
     }
@@ -569,6 +592,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_adverse_event(&env, &event);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AdverseEvent(event_id));
 
         // Emit event
         AdverseEventReported {
@@ -610,6 +634,7 @@ impl ClinicalTrialContract {
         enrollment.data_retention_consent = data_retention_consent;
 
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
 
         // Update trial enrollment count
         let mut trial = storage::get_trial(&env, enrollment.trial_record_id)?;
@@ -617,6 +642,7 @@ impl ClinicalTrialContract {
             trial.current_enrollment -= 1;
         }
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(enrollment.trial_record_id));
 
         // Decrement site enrollment if this enrollment was site-scoped
         if let Some(site_id) = enrollment.site_id {
@@ -681,6 +707,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_protocol_deviation(&env, enrollment_id, &deviation);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ProtocolDeviation(enrollment_id));
 
         Ok(())
     }
@@ -714,6 +741,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_safety_report(&env, trial_record_id, &report);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SafetyReport(trial_record_id));
 
         // Emit event
         SafetyReportSubmitted {
@@ -779,6 +807,7 @@ impl ClinicalTrialContract {
 
     /// Get trial information
     pub fn get_trial(env: Env, trial_record_id: u64) -> Result<types::ClinicalTrial, Error> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Trial(trial_record_id));
         storage::get_trial(&env, trial_record_id)
     }
 
@@ -790,6 +819,7 @@ impl ClinicalTrialContract {
     ) -> Result<ParticipantEnrollment, Error> {
         requester.require_auth();
 
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Enrollment(enrollment_id));
         let enrollment = storage::get_enrollment(&env, enrollment_id)?;
 
         // Check authorization (patient or PI)
@@ -809,6 +839,7 @@ impl ClinicalTrialContract {
     ) -> Result<AdverseEventReport, Error> {
         requester.require_auth();
 
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::AdverseEvent(event_id));
         let event = storage::get_adverse_event(&env, event_id)?;
         let enrollment = storage::get_enrollment(&env, event.enrollment_id)?;
         let trial = storage::get_trial(&env, enrollment.trial_record_id)?;
@@ -919,6 +950,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_safety_halt(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SafetyHalt(trial_record_id));
 
         SafetyHaltProposed {
             trial_record_id,
@@ -965,6 +997,7 @@ impl ClinicalTrialContract {
             let mut trial = storage::get_trial(&env, trial_record_id)?;
             trial.status = TrialStatus::Suspended;
             storage::save_trial(&env, &trial);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
             SafetyHaltApproved {
                 trial_record_id,
@@ -974,6 +1007,7 @@ impl ClinicalTrialContract {
         }
 
         storage::save_safety_halt(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::SafetyHalt(trial_record_id));
 
         Ok(())
     }
@@ -1019,6 +1053,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_resume_proposal(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ResumeProposal(trial_record_id));
 
         SafetyHaltResumeProposed {
             trial_record_id,
@@ -1064,6 +1099,7 @@ impl ClinicalTrialContract {
             let mut trial = storage::get_trial(&env, trial_record_id)?;
             trial.status = TrialStatus::Active;
             storage::save_trial(&env, &trial);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
             SafetyHaltResumed {
                 trial_record_id,
@@ -1073,6 +1109,7 @@ impl ClinicalTrialContract {
         }
 
         storage::save_resume_proposal(&env, &proposal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::ResumeProposal(trial_record_id));
 
         Ok(())
     }
@@ -1127,6 +1164,7 @@ impl ClinicalTrialContract {
         };
 
         storage::save_site(&env, &site);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Site(trial_record_id, site_id));
         storage::add_trial_site(&env, trial_record_id, site_id);
 
         Ok(site_id)
@@ -1206,14 +1244,17 @@ impl ClinicalTrialContract {
         };
 
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
         storage::add_trial_enrollment(&env, trial_record_id, enrollment_id);
         storage::add_patient_enrollment(&env, &patient_id, enrollment_id);
 
         site.enrolled += 1;
         storage::save_site(&env, &site);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Site(trial_record_id, site_id));
 
         trial.current_enrollment += 1;
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         ParticipantEnrolled {
             enrollment_id,
@@ -1312,11 +1353,13 @@ impl ClinicalTrialContract {
         };
 
         storage::save_enrollment(&env, &enrollment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Enrollment(enrollment_id));
         storage::add_trial_enrollment(&env, trial_record_id, enrollment_id);
         storage::add_patient_enrollment(&env, &patient_id, enrollment_id);
 
         trial.current_enrollment += 1;
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         // Increment site enrollment if re-enrolling at a site
         if let Some(site_id) = prior.site_id {
@@ -1324,6 +1367,7 @@ impl ClinicalTrialContract {
                 .ok_or(Error::SiteNotFound)?;
             site.enrolled += 1;
             storage::save_site(&env, &site);
+            ttl_config::extend_critical_ttl(&env, &DataKey::Site(trial_record_id, site_id));
         }
 
         ParticipantReEnrolled {
@@ -1371,6 +1415,7 @@ impl ClinicalTrialContract {
         trial.study_phase = new_phase.clone();
         trial.protocol_hash = new_protocol_hash.clone();
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         TrialPhaseAdvanced {
             trial_record_id,
@@ -1418,9 +1463,11 @@ impl ClinicalTrialContract {
         };
 
         storage::append_amendment(&env, &amendment);
+        ttl_config::extend_critical_ttl(&env, &DataKey::AmendmentLog(trial_record_id));
 
         trial.protocol_hash = new_hash.clone();
         storage::save_trial(&env, &trial);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Trial(trial_record_id));
 
         ProtocolAmendmentRecorded {
             trial_record_id,
@@ -1438,6 +1485,7 @@ impl ClinicalTrialContract {
         env: Env,
         trial_record_id: u64,
     ) -> Vec<ProtocolAmendment> {
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::AmendmentLog(trial_record_id));
         storage::get_amendment_log(&env, trial_record_id)
     }
 

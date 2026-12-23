@@ -277,9 +277,9 @@ impl HAITrackingContract {
             resolved: false,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::InfectionCase(infection_id), &case);
+        let case_key = DataKey::InfectionCase(infection_id);
+        env.storage().persistent().set(&case_key, &case);
+        ttl_config::extend_critical_ttl(&env, &case_key);
         Self::push_id(
             &env,
             DataKey::FacilityInfectionMonth(
@@ -315,9 +315,9 @@ impl HAITrackingContract {
         };
 
         case.organisms.push_back(organism);
-        env.storage()
-            .persistent()
-            .set(&DataKey::InfectionCase(infection_id), &case);
+        let case_key = DataKey::InfectionCase(infection_id);
+        env.storage().persistent().set(&case_key, &case);
+        ttl_config::extend_critical_ttl(&env, &case_key);
 
         Ok(())
     }
@@ -370,9 +370,9 @@ impl HAITrackingContract {
             return Err(Error::NotFound);
         }
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::InfectionCase(infection_id), &case);
+        let case_key = DataKey::InfectionCase(infection_id);
+        env.storage().persistent().set(&case_key, &case);
+        ttl_config::extend_critical_ttl(&env, &case_key);
 
         Ok(())
     }
@@ -416,9 +416,9 @@ impl HAITrackingContract {
                     {
                         case_count += 1;
                         case.outbreak_related = true;
-                        env.storage()
-                            .persistent()
-                            .set(&DataKey::InfectionCase(case_id), &case);
+                        let case_key = DataKey::InfectionCase(case_id);
+                        env.storage().persistent().set(&case_key, &case);
+                        ttl_config::extend_critical_ttl(&env, &case_key);
                     }
                 }
             }
@@ -440,9 +440,9 @@ impl HAITrackingContract {
             active: true,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::OutbreakCluster(outbreak_id), &cluster);
+        let cluster_key = DataKey::OutbreakCluster(outbreak_id);
+        env.storage().persistent().set(&cluster_key, &cluster);
+        ttl_config::extend_operational_ttl(&env, &cluster_key);
         Self::push_id(&env, DataKey::OutbreakIds, outbreak_id);
 
         Ok(Some(outbreak_id))
@@ -456,11 +456,13 @@ impl HAITrackingContract {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         lead_investigator.require_auth();
+        let cluster_key = DataKey::OutbreakCluster(outbreak_id);
         let outbreak: OutbreakCluster = env
             .storage()
             .persistent()
-            .get(&DataKey::OutbreakCluster(outbreak_id))
+            .get(&cluster_key)
             .ok_or(Error::NotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &cluster_key);
 
         env.events().publish(
             (Symbol::new(&env, "outbreak_investigation"), outbreak_id),
@@ -501,9 +503,9 @@ impl HAITrackingContract {
             active: true,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::IsolationPrecaution(precaution_id), &record);
+        let precaution_key = DataKey::IsolationPrecaution(precaution_id);
+        env.storage().persistent().set(&precaution_key, &record);
+        ttl_config::extend_operational_ttl(&env, &precaution_key);
         Self::push_id(&env, DataKey::PrecautionIds, precaution_id);
 
         Ok(precaution_id)
@@ -515,11 +517,13 @@ impl HAITrackingContract {
         discontinued_by: Address,
         reason: String,
     ) -> Result<(), Error> {
+        let precaution_key = DataKey::IsolationPrecaution(precaution_id);
         let mut precaution: IsolationPrecaution = env
             .storage()
             .persistent()
-            .get(&DataKey::IsolationPrecaution(precaution_id))
+            .get(&precaution_key)
             .ok_or(Error::NotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &precaution_key);
 
         if discontinued_by != precaution.indicated_by {
             return Err(Error::NotAuthorized);
@@ -531,11 +535,12 @@ impl HAITrackingContract {
         }
 
         precaution.active = false;
-        env.storage()
-            .persistent()
-            .set(&DataKey::IsolationPrecaution(precaution_id), &precaution);
+        env.storage().persistent().set(&precaution_key, &precaution);
+        ttl_config::extend_operational_ttl(&env, &precaution_key);
 
-        env.storage().persistent().set(&DataKey::DiscontinuedBy(precaution_id), &discontinued_by);
+        let discontinued_key = DataKey::DiscontinuedBy(precaution_id);
+        env.storage().persistent().set(&discontinued_key, &discontinued_by);
+        ttl_config::extend_operational_ttl(&env, &discontinued_key);
 
         env.events().publish(
             (Symbol::new(&env, "precaution_discontinued"), precaution_id),
@@ -565,9 +570,9 @@ impl HAITrackingContract {
         }
 
         case.patient_days = Some(patient_days);
-        env.storage()
-            .persistent()
-            .set(&DataKey::InfectionCase(infection_id), &case);
+        let case_key = DataKey::InfectionCase(infection_id);
+        env.storage().persistent().set(&case_key, &case);
+        ttl_config::extend_critical_ttl(&env, &case_key);
 
         Ok(())
     }
@@ -604,6 +609,7 @@ impl HAITrackingContract {
             let mut days = Self::get_ids(&env, month_key.clone());
             days.push_back(day_index);
             env.storage().persistent().set(&month_key, &days);
+            ttl_config::extend_critical_ttl(&env, &month_key);
 
             let facility_month_key = DataKey::CensusFacilityMonthDays(facility_id.clone(), month);
             let mut facility_days = Self::get_ids(&env, facility_month_key.clone());
@@ -616,6 +622,7 @@ impl HAITrackingContract {
                 env.storage()
                     .persistent()
                     .set(&facility_month_key, &facility_days);
+                ttl_config::extend_critical_ttl(&env, &facility_month_key);
             }
         }
 
@@ -635,6 +642,7 @@ impl HAITrackingContract {
         if !unit_found {
             units.push_back(unit.clone());
             env.storage().persistent().set(&facility_day_key, &units);
+            ttl_config::extend_critical_ttl(&env, &facility_day_key);
         }
 
         let record = CensusRecord {
@@ -647,6 +655,7 @@ impl HAITrackingContract {
             ventilator_days,
         };
         env.storage().persistent().set(&census_key, &record);
+        ttl_config::extend_critical_ttl(&env, &census_key);
         Ok(())
     }
 
@@ -681,9 +690,9 @@ impl HAITrackingContract {
             observer,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::HandHygieneRecord(record_id), &record);
+        let record_key = DataKey::HandHygieneRecord(record_id);
+        env.storage().persistent().set(&record_key, &record);
+        ttl_config::extend_critical_ttl(&env, &record_key);
 
         Ok(())
     }
@@ -738,17 +747,19 @@ impl HAITrackingContract {
             let last_month = Self::month_bucket(time_period_end);
             let mut month = first_month;
             loop {
-                let day_indexes = Self::get_ids(
-                    &env,
-                    DataKey::CensusMonthDays(facility_id.clone(), unit_id.clone(), month),
-                );
+                let month_key =
+                    DataKey::CensusMonthDays(facility_id.clone(), unit_id.clone(), month);
+                let day_indexes = Self::get_ids(&env, month_key.clone());
+                ttl_config::extend_critical_ttl_if_exists(&env, &month_key);
                 let mut day_index = 0u32;
                 while day_index < day_indexes.len() {
                     if let Some(day) = day_indexes.get(day_index) {
-                        let census: Option<CensusRecord> = env.storage().persistent().get(
-                            &DataKey::Census(facility_id.clone(), unit_id.clone(), day),
-                        );
+                        let census_key =
+                            DataKey::Census(facility_id.clone(), unit_id.clone(), day);
+                        let census: Option<CensusRecord> =
+                            env.storage().persistent().get(&census_key);
                         if let Some(census) = census {
+                            ttl_config::extend_critical_ttl_if_exists(&env, &census_key);
                             if census.date <= time_period_end
                                 && census.date.saturating_add(86_399) >= time_period_start
                             {
@@ -770,10 +781,10 @@ impl HAITrackingContract {
             let last_month = Self::month_bucket(time_period_end);
             let mut month = first_month;
             loop {
-                let days = Self::get_ids(
-                    &env,
-                    DataKey::CensusFacilityMonthDays(facility_id.clone(), month),
-                );
+                let facility_month_key =
+                    DataKey::CensusFacilityMonthDays(facility_id.clone(), month);
+                let days = Self::get_ids(&env, facility_month_key.clone());
+                ttl_config::extend_critical_ttl_if_exists(&env, &facility_month_key);
                 let mut day_index = 0u32;
                 while day_index < days.len() {
                     if let Some(day) = days.get(day_index) {
@@ -781,23 +792,21 @@ impl HAITrackingContract {
                         if date <= time_period_end
                             && date.saturating_add(86_399) >= time_period_start
                         {
+                            let units_key =
+                                DataKey::CensusFacilityDayUnits(facility_id.clone(), day);
                             let units: Vec<String> = env
                                 .storage()
                                 .persistent()
-                                .get(&DataKey::CensusFacilityDayUnits(
-                                    facility_id.clone(),
-                                    day,
-                                ))
+                                .get(&units_key)
                                 .unwrap_or(Vec::new(&env));
+                            ttl_config::extend_critical_ttl_if_exists(&env, &units_key);
                             for unit_id in units.iter() {
-                                let census: Option<CensusRecord> = env.storage().persistent().get(
-                                    &DataKey::Census(
-                                        facility_id.clone(),
-                                        unit_id,
-                                        day,
-                                    ),
-                                );
+                                let census_key =
+                                    DataKey::Census(facility_id.clone(), unit_id, day);
+                                let census: Option<CensusRecord> =
+                                    env.storage().persistent().get(&census_key);
                                 if let Some(census) = census {
+                                    ttl_config::extend_critical_ttl_if_exists(&env, &census_key);
                                     denominator = denominator.saturating_add(
                                         Self::census_days_for_type(&env, &census, &infection_type),
                                     );
@@ -821,9 +830,12 @@ impl HAITrackingContract {
         let rate_per_1000_days_x100 =
             (i64::from(numerator) * 100_000) / i64::from(denominator);
         let sir_x100 = unit.and_then(|unit_id| {
-            let config: Option<WardRateConfig> = env.storage().persistent().get(
-                &DataKey::WardRateConfig(facility_id.clone(), unit_id, infection_type.clone()),
-            );
+            let config_key =
+                DataKey::WardRateConfig(facility_id.clone(), unit_id, infection_type.clone());
+            let config: Option<WardRateConfig> = env.storage().persistent().get(&config_key);
+            if config.is_some() {
+                ttl_config::extend_operational_ttl_if_exists(&env, &config_key);
+            }
             config.and_then(|config| {
                 if config.baseline_rate_x100 <= 0 {
                     return None;
@@ -862,9 +874,9 @@ impl HAITrackingContract {
             device_utilization_hash,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::NhsnReport(report_id), &report);
+        let report_key = DataKey::NhsnReport(report_id);
+        env.storage().persistent().set(&report_key, &report);
+        ttl_config::extend_critical_ttl(&env, &report_key);
 
         Ok(report_id)
     }
@@ -897,9 +909,9 @@ impl HAITrackingContract {
             dot_per_1000_days_x100,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::StewardshipRecord(record_id), &record);
+        let record_key = DataKey::StewardshipRecord(record_id);
+        env.storage().persistent().set(&record_key, &record);
+        ttl_config::extend_critical_ttl(&env, &record_key);
 
         Ok(())
     }
@@ -935,11 +947,11 @@ impl HAITrackingContract {
         let mut i = 0u32;
         while i < outbreak_ids.len() {
             if let Some(outbreak_id) = outbreak_ids.get(i) {
-                let cluster: Option<OutbreakCluster> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::OutbreakCluster(outbreak_id));
+                let cluster_key = DataKey::OutbreakCluster(outbreak_id);
+                let cluster: Option<OutbreakCluster> =
+                    env.storage().persistent().get(&cluster_key);
                 if let Some(cluster) = cluster {
+                    ttl_config::extend_operational_ttl_if_exists(&env, &cluster_key);
                     if cluster.facility_id == facility_id && cluster.active {
                         out.push_back(cluster);
                     }
@@ -971,10 +983,9 @@ impl HAITrackingContract {
             threshold_multiplier_x100,
             baseline_rate_x100,
         };
-        env.storage().persistent().set(
-            &DataKey::WardRateConfig(facility_id, ward_id, infection_type),
-            &config,
-        );
+        let config_key = DataKey::WardRateConfig(facility_id, ward_id, infection_type);
+        env.storage().persistent().set(&config_key, &config);
+        ttl_config::extend_operational_ttl(&env, &config_key);
         Ok(())
     }
 
@@ -989,15 +1000,17 @@ impl HAITrackingContract {
             return Err(Error::InvalidInfectionType);
         }
 
+        let config_key = DataKey::WardRateConfig(
+            facility_id.clone(),
+            ward_id.clone(),
+            infection_type.clone(),
+        );
         let config: WardRateConfig = env
             .storage()
             .persistent()
-            .get(&DataKey::WardRateConfig(
-                facility_id.clone(),
-                ward_id.clone(),
-                infection_type.clone(),
-            ))
+            .get(&config_key)
             .ok_or(Error::NotFound)?;
+        ttl_config::extend_operational_ttl_if_exists(&env, &config_key);
 
         let now = env.ledger().timestamp();
         let window_secs = u64::from(config.window_days) * 86_400;
@@ -1035,17 +1048,18 @@ impl HAITrackingContract {
         let last_month = Self::month_bucket(now);
         let mut month = first_month;
         loop {
-            let day_indexes = Self::get_ids(
-                &env,
-                DataKey::CensusMonthDays(facility_id.clone(), ward_id.clone(), month),
-            );
+            let month_key =
+                DataKey::CensusMonthDays(facility_id.clone(), ward_id.clone(), month);
+            let day_indexes = Self::get_ids(&env, month_key.clone());
+            ttl_config::extend_critical_ttl_if_exists(&env, &month_key);
             let mut day_index = 0u32;
             while day_index < day_indexes.len() {
                 if let Some(day) = day_indexes.get(day_index) {
-                    let census: Option<CensusRecord> = env.storage().persistent().get(
-                        &DataKey::Census(facility_id.clone(), ward_id.clone(), day),
-                    );
+                    let census_key = DataKey::Census(facility_id.clone(), ward_id.clone(), day);
+                    let census: Option<CensusRecord> =
+                        env.storage().persistent().get(&census_key);
                     if let Some(census) = census {
+                        ttl_config::extend_critical_ttl_if_exists(&env, &census_key);
                         if census.date >= window_start && census.date <= now {
                             denominator = denominator.saturating_add(
                                 Self::census_days_for_type(&env, &census, &infection_type),
@@ -1102,11 +1116,11 @@ impl HAITrackingContract {
         let mut i = 0u32;
         while i < precaution_ids.len() {
             if let Some(precaution_id) = precaution_ids.get(i) {
-                let precaution: Option<IsolationPrecaution> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::IsolationPrecaution(precaution_id));
+                let precaution_key = DataKey::IsolationPrecaution(precaution_id);
+                let precaution: Option<IsolationPrecaution> =
+                    env.storage().persistent().get(&precaution_key);
                 if let Some(precaution) = precaution {
+                    ttl_config::extend_operational_ttl_if_exists(&env, &precaution_key);
                     if precaution.patient_id == patient_id && precaution.active {
                         out.push_back(precaution);
                     }
@@ -1119,10 +1133,14 @@ impl HAITrackingContract {
     }
 
     fn get_infection_case_internal(env: &Env, infection_id: u64) -> Result<InfectionCase, Error> {
-        env.storage()
+        let key = DataKey::InfectionCase(infection_id);
+        let case: InfectionCase = env
+            .storage()
             .persistent()
-            .get(&DataKey::InfectionCase(infection_id))
-            .ok_or(Error::NotFound)
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
+        Ok(case)
     }
 
     fn next_id(env: &Env, counter_key: Symbol) -> u64 {
@@ -1133,13 +1151,17 @@ impl HAITrackingContract {
         let mut ids = Self::get_ids(env, list_key.clone());
         ids.push_back(id);
         env.storage().persistent().set(&list_key, &ids);
+        ttl_config::extend_critical_ttl(env, &list_key);
     }
 
     fn get_ids(env: &Env, list_key: DataKey) -> Vec<u64> {
-        env.storage()
+        let ids: Vec<u64> = env
+            .storage()
             .persistent()
             .get(&list_key)
-            .unwrap_or(Vec::new(env))
+            .unwrap_or(Vec::new(env));
+        ttl_config::extend_critical_ttl_if_exists(env, &list_key);
+        ids
     }
 
     fn get_case_ids_for_period(
@@ -1154,14 +1176,13 @@ impl HAITrackingContract {
         let last_month = Self::month_bucket(end);
         let mut month = first_month;
         loop {
-            let ids = Self::get_ids(
-                env,
-                DataKey::FacilityInfectionMonth(
-                    facility_id.clone(),
-                    infection_type.clone(),
-                    month,
-                ),
+            let month_key = DataKey::FacilityInfectionMonth(
+                facility_id.clone(),
+                infection_type.clone(),
+                month,
             );
+            let ids = Self::get_ids(env, month_key.clone());
+            ttl_config::extend_critical_ttl_if_exists(env, &month_key);
             for infection_id in ids.iter() {
                 cases.push_back(infection_id);
             }
