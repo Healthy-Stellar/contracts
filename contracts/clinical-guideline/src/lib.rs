@@ -168,6 +168,7 @@ impl ClinicalGuidelineContract {
         };
 
         env.storage().persistent().set(&key, &metadata);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("reg_guide"), guideline_id),
@@ -211,6 +212,7 @@ impl ClinicalGuidelineContract {
         };
 
         env.storage().persistent().set(&key, &metadata);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("upd_guide"), guideline_id),
@@ -304,9 +306,9 @@ impl ClinicalGuidelineContract {
             status: ReminderStatus::Pending,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Reminder(patient_id.clone(), reminder_id), &reminder);
+        let reminder_key = DataKey::Reminder(patient_id.clone(), reminder_id);
+        env.storage().persistent().set(&reminder_key, &reminder);
+        ttl_config::extend_critical_ttl(&env, &reminder_key);
         env.storage()
             .persistent()
             .set(&counter_key, &(reminder_id + 1));
@@ -314,6 +316,11 @@ impl ClinicalGuidelineContract {
             .persistent()
             .set(&open_key, &(open_count + 1));
 
+        let patient_pseudonym = shared::events::patient_pseudonym(
+            &env,
+            &symbol_short!("guideline"),
+            &patient_id,
+        );
         env.events().publish(
             (symbol_short!("create_rem"), reminder_id),
             (Self::patient_pseudonym(&env, &patient_id), reminder_type),
@@ -501,4 +508,5 @@ impl ClinicalGuidelineContract {
     }
 }
 
+#[cfg(test)]
 mod test;

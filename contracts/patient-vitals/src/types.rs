@@ -1,4 +1,4 @@
-use soroban_sdk::{contracterror, contracttype, Address, String, Symbol};
+use soroban_sdk::{contracterror, contracttype, Address, Env, String, Symbol};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -68,6 +68,10 @@ pub const AGG_WINDOW_SECONDS: u64 = 86400;  // 24-hour aggregate buckets
 pub const PAGE_SIZE: u32 = 50;
 /// Minimum seconds between repeated alerts for the same patient+vital_type.
 pub const ALERT_COOLDOWN_SECONDS: u64 = 300; // 5 minutes
+/// #1121: number of ring-buffered alert slots per (patient, vital_type).
+/// Alerts are stored at `seq % MAX_ALERTS_PER_VITAL`, so older alerts are
+/// overwritten once this many have been written.
+pub const MAX_ALERTS_PER_VITAL: u32 = 32;
 /// Number of window indices stored per per-day index page.
 /// Bounds the size of each `WindowPage` entry so write cost stays constant
 /// regardless of how many windows a patient has accumulated.
@@ -94,6 +98,9 @@ pub enum DataKey {
     LatestRawWindow(Address),
     /// Last alert timestamp for (patient, vital_type) — cooldown tracking
     LastAlertTime(Address, Symbol),
+    /// Per-patient index of raw/agg window indices written (used for queries
+    /// and deregistration). Maintained by `record_vital_signs`.
+    PatientWindows(Address),
     /// Bounded per-day index page of raw/agg window indices written for a
     /// patient. Keyed by `(patient, day)` where `day = raw_idx / WINDOW_PAGE_CAPACITY`.
     /// Replaces the unbounded `PatientWindows` vector so each write touches at
@@ -123,10 +130,10 @@ pub struct WindowPage {
 }
 
 impl WindowPage {
-    pub fn new() -> Self {
+    pub fn new(env: &Env) -> Self {
         Self {
-            raw_indices: soroban_sdk::Vec::new(),
-            agg_indices: soroban_sdk::Vec::new(),
+            raw_indices: soroban_sdk::Vec::new(env),
+            agg_indices: soroban_sdk::Vec::new(env),
         }
     }
 
@@ -143,6 +150,18 @@ impl WindowPage {
             self.agg_indices.push_back(agg_idx);
         }
     }
+}
+
+/// Per-patient index of raw and aggregate window indices written for a
+/// patient. Maintained by `record_vital_signs` and used for queries and
+/// deregistration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowIndex {
+    /// Distinct `raw_idx` values (= measurement_time / RAW_WINDOW_SECONDS).
+    pub raw_indices: soroban_sdk::Vec<u64>,
+    /// Distinct `agg_idx` values (= measurement_time / AGG_WINDOW_SECONDS).
+    pub agg_indices: soroban_sdk::Vec<u64>,
 }
 
 /// Per-vital running accumulator used while building a daily aggregate.
@@ -251,5 +270,3 @@ pub struct VitalReading {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceReading {
     pub reading_time: u64,
-    pub values: VitalSigns, // Can contain the required vital metric(s)
-}

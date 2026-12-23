@@ -1063,3 +1063,41 @@ fn test_set_medication_contraindications_rejects_non_writer() {
 
     client.set_medication_contraindications(&registry_admin, &med, &contraindications);
 }
+
+// ── #1221: prescribing before the provider registry is configured ──────────
+
+#[test]
+fn test_issue_prescription_fails_when_provider_registry_not_initialized() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(PrescriptionContract, ());
+    let client = PrescriptionContractClient::new(&env, &contract_id);
+
+    // Deliberately skip `initialize` / `set_provider_registry`: the registry
+    // pointer is unset, so prescribing must fail closed with NotInitialized.
+    let provider = Address::generate(&env);
+    let patient = Address::generate(&env);
+    let pharmacy = Address::generate(&env);
+
+    let request = IssueRequest {
+        medication_name: String::from_str(&env, "Amoxicillin"),
+        ndc_code: String::from_str(&env, "0501-1234-01"),
+        dosage: String::from_str(&env, "500mg"),
+        quantity: 30,
+        days_supply: 10,
+        refills_allowed: 0,
+        instructions_hash: BytesN::from_array(&env, &[0u8; 32]),
+        is_controlled: false,
+        schedule: None,
+        valid_until: 10_000_000,
+        substitution_allowed: true,
+        pharmacy_id: Some(pharmacy.clone()),
+        bypass_allergy_check: false,
+        dea_number: None,
+        bypass_reason_hash: None,
+    };
+
+    let result = client.try_issue_prescription(&provider, &patient, &request);
+    assert_eq!(result, Err(Ok(Error::NotInitialized)));
+}

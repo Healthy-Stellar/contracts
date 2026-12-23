@@ -21,6 +21,23 @@
 //!   `min(proof_expiry, now + nullifier_ttl)`.
 //! - Integration point: other contracts call `verify_eligibility` and receive
 //!   a typed `Ok(())` / `Err(Error)` they can gate their own logic on.
+//!
+//! ## Replay-protection assumptions (persistent TTL)
+//!
+//! Replay protection must not depend on client tooling restoring archived
+//! entries. Every persistent entry written by this contract is therefore
+//! extended with `ttl_config::extend_critical_ttl` so it stays live for at
+//! least the default persistent TTL, and hot reads (`is_nullified`,
+//! `is_eligible`, and the internal nullifier check) refresh live entries with
+//! `extend_critical_ttl_if_exists`.
+//!
+//! A nullifier written at ledger time `T` is extended to live until at least
+//! `max(proof_expiry, T + nullifier_ttl)` — the proof's own validity window —
+//! and never less than the default persistent TTL. Because `proof_expiry` is
+//! checked against the ledger timestamp before the nullifier is consulted, a
+//! proof whose nullifier has lapsed is already expired and cannot be
+//! replayed. The nullifier entry itself is only allowed to be archived once
+//! both the proof and the configured nullifier TTL have elapsed.
 
 // ── Mainnet deployment gate ───────────────────────────────────────────────────
 // Building with `--features mainnet` is a hard error until a real Groth16/PLONK
@@ -77,6 +94,10 @@ const SUBJECT_DOMAIN: &[u8] = b"zk-elig-subject";
 const CONTRACT_DOMAIN: &[u8] = b"zk-elig-contract";
 /// Domain tag mixed into the network binding hash.
 const NETWORK_DOMAIN: &[u8] = b"zk-elig-network";
+/// Whether eligibility verification is enabled. Must stay `false` until
+/// `run_verification` is backed by a real pairing verifier (#998, #821):
+/// the current SHA-256 tag check is forgeable from public data.
+const VERIFIER_AVAILABLE: bool = false;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
@@ -112,6 +133,10 @@ pub enum Error {
     ContextMismatch      = 19,
     /// The proof's circuit-level nullifier public input is missing or invalid.
     InvalidNullifier     = 20,
+    /// Returned by `verify_eligibility` and `verify_eligibility_batch` while
+    /// `VERIFIER_AVAILABLE` is `false`. Eligibility is refused rather than
+    /// granted on the forgeable stub (#998).
+    VerifierUnavailable  = 21,
 }
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
@@ -125,7 +150,7 @@ pub enum DataKey {
     /// Nullifier: proof hash → NullifierRecord (schema version + expiry timestamp).
     Nullifier(BytesN<32>),
     /// Cached subject eligibility after a successful proof.
-    /// Value is a (bool, u64) tuple: (eligible, expires_at_timestamp)
+    /// Value is a (bool, u64, u32) tuple: (eligible, expires_at_timestamp, schema_version)
     Eligibility(Address),
     /// Configurable TTL (in seconds) for nullifier entries.
     NullifierTtlSeconds,
@@ -188,7 +213,9 @@ impl ZkEligibility {
     pub fn __constructor(env: Env, admin: Address) {
         ttl_config::extend_instance_ttl(&env);
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().set(&DataKey::Initialized, &true);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Initialized);
     }
 
     /// Set the nullifier TTL in seconds. Admin only. Must be within
@@ -202,6 +229,7 @@ impl ZkEligibility {
         env.storage()
             .persistent()
             .set(&DataKey::NullifierTtlSeconds, &ttl_seconds);
+        ttl_config::extend_critical_ttl(&env, &DataKey::NullifierTtlSeconds);
         env.events()
             .publish((symbol_short!("nul_ttl"),), ttl_seconds);
         Ok(())
@@ -232,6 +260,7 @@ impl ZkEligibility {
             migrated_to: 0,
         };
         env.storage().persistent().set(&key, &entry);
+        ttl_config::extend_critical_ttl(&env, &key);
         env.events()
             .publish((symbol_short!("vk_reg"), schema_version), symbol_short!("ok"));
         Ok(())
@@ -239,6 +268,11 @@ impl ZkEligibility {
 
     /// Deprecate a verifier key so no new proofs can be verified against it.
     /// Admin only. Existing nullifiers are unaffected.
+    ///
+    /// Eligibility cached under this schema stops counting immediately unless
+    /// the schema is migrated (see `is_eligible`). No subject count is emitted:
+    /// the contract keeps no subject index, so consumers must re-check
+    /// `is_eligible` rather than rely on the event.
     pub fn deprecate_verifier_key(
         env: Env,
         admin: Address,
@@ -257,6 +291,7 @@ impl ZkEligibility {
 
         entry.active = false;
         env.storage().persistent().set(&key, &entry);
+        ttl_config::extend_critical_ttl(&env, &key);
         env.events()
             .publish((symbol_short!("vk_dep"), schema_version), symbol_short!("ok"));
         Ok(())
@@ -328,6 +363,7 @@ impl ZkEligibility {
 
         old_entry.migrated_to = new_version;
         env.storage().persistent().set(&old_key, &old_entry);
+        ttl_config::extend_critical_ttl(&env, &old_key);
 
         env.events().publish(
             (symbol_short!("sch_migr"), old_version),
@@ -368,6 +404,9 @@ impl ZkEligibility {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
+        if !VERIFIER_AVAILABLE {
+            return Err(Error::VerifierUnavailable);
+        }
         subject.require_auth();
 
         // ── Bound checks ──────────────────────────────────────────────────────
@@ -460,9 +499,10 @@ impl ZkEligibility {
                 .timestamp()
                 .saturating_add(Self::nullifier_ttl(&env) as u64),
         );
-        env.storage()
-            .persistent()
-            .set(&DataKey::Eligibility(subject.clone()), &(true, eligibility_expires_at));
+        env.storage().persistent().set(
+            &DataKey::Eligibility(subject.clone()),
+            &(true, eligibility_expires_at, bundle.schema_version),
+        );
 
         env.events().publish(
             (symbol_short!("zk_ok"), subject, bundle.schema_version),
@@ -484,6 +524,9 @@ impl ZkEligibility {
     ) -> Result<Vec<bool>, Error> {
         ttl_config::extend_instance_ttl(&env);
         Self::assert_initialized(&env)?;
+        if !VERIFIER_AVAILABLE {
+            return Err(Error::VerifierUnavailable);
+        }
 
         let len = subjects.len();
         if len > MAX_BATCH_SIZE || bundles.len() > MAX_BATCH_SIZE || len != bundles.len() {
@@ -515,17 +558,21 @@ impl ZkEligibility {
     }
 
     /// Check whether a subject has a cached successful eligibility proof.
-    /// Returns false if the cached entry has expired.
+    /// Returns false if the cached entry has expired, or if the schema that
+    /// granted it is deprecated without migration (e.g. a compromised key).
     pub fn is_eligible(env: Env, subject: Address) -> bool {
-        let cache_entry: Option<(bool, u64)> = env
+        let cache_entry: Option<(bool, u64, u32)> = env
             .storage()
             .persistent()
             .get(&DataKey::Eligibility(subject));
 
         match cache_entry {
-            Some((eligible, expires_at)) => {
+            Some((eligible, expires_at, schema_version)) => {
                 // Check if cache has expired
                 if env.ledger().timestamp() >= expires_at {
+                    return false;
+                }
+                if !Self::schema_usable(&env, schema_version) {
                     return false;
                 }
                 eligible
@@ -534,7 +581,56 @@ impl ZkEligibility {
         }
     }
 
+    /// Revoke a subject's cached eligibility. Admin only.
+    /// `reason_code` is emitted in the event for audit and is not stored.
+    pub fn revoke_eligibility(
+        env: Env,
+        admin: Address,
+        subject: Address,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        Self::assert_initialized(&env)?;
+        Self::assert_admin(&env, &admin)?;
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Eligibility(subject.clone()));
+        env.events()
+            .publish((symbol_short!("elig_rev"), subject), reason_code);
+        Ok(())
+    }
+
+    /// Clear the caller's own cached eligibility. The subject must sign.
+    pub fn clear_eligibility(env: Env, subject: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        Self::assert_initialized(&env)?;
+        subject.require_auth();
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Eligibility(subject.clone()));
+        env.events()
+            .publish((symbol_short!("elig_clr"), subject), symbol_short!("ok"));
+        Ok(())
+    }
+
     // ── internal helpers ──────────────────────────────────────────────────────
+
+    /// Returns `true` when a schema's verifier key may still back cached state:
+    /// the key is active, or it was migrated to a new version. Deprecated
+    /// schemas deprecated WITHOUT migration are not usable, so the nullifiers
+    /// and eligibility entries recorded under them are void.
+    fn schema_usable(env: &Env, schema_version: u32) -> bool {
+        match env
+            .storage()
+            .persistent()
+            .get::<DataKey, VerifierKeyEntry>(&DataKey::VerifierKey(schema_version))
+        {
+            Some(entry) => entry.active || entry.migrated_to > 0,
+            None => false,
+        }
+    }
 
     /// Returns `true` when the nullifier for `proof_hash` is active:
     /// - The record exists and has not yet reached its `expires_at` timestamp.
@@ -543,11 +639,9 @@ impl ZkEligibility {
     ///   deprecated schemas have their nullifiers invalidated so subjects
     ///   can re-verify under the new key.
     fn nullifier_active(env: &Env, proof_hash: &BytesN<32>) -> bool {
-        let record: NullifierRecord = match env
-            .storage()
-            .persistent()
-            .get(&DataKey::Nullifier(proof_hash.clone()))
-        {
+        let key = DataKey::Nullifier(proof_hash.clone());
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
+        let record: NullifierRecord = match env.storage().persistent().get(&key) {
             Some(r) => r,
             None => return false,
         };
@@ -556,14 +650,7 @@ impl ZkEligibility {
             return false;
         }
 
-        match env
-            .storage()
-            .persistent()
-            .get::<DataKey, VerifierKeyEntry>(&DataKey::VerifierKey(record.schema_version))
-        {
-            Some(entry) => entry.active || entry.migrated_to > 0,
-            None => false,
-        }
+        Self::schema_usable(env, record.schema_version)
     }
 
     fn nullifier_ttl(env: &Env) -> u32 {
@@ -575,16 +662,23 @@ impl ZkEligibility {
 
     /// Keeps the nullifier at least until the proof's own expiry, so the proof
     /// cannot be replayed after its nullifier lapses.
+    ///
+    /// The persistent entry is extended to live for at least
+    /// `max(proof_expiry, now + nullifier_ttl)` (and never less than the
+    /// default persistent TTL), so replay protection does not depend on
+    /// client-side footprint restoration.
     fn store_nullifier(env: &Env, proof_hash: &BytesN<32>, schema_version: u32, proof_expiry: u64) {
-        let ttl_expiry = env
-            .ledger()
-            .timestamp()
-            .saturating_add(Self::nullifier_ttl(env) as u64);
+        let now = env.ledger().timestamp();
+        let ttl_expiry = now.saturating_add(Self::nullifier_ttl(env) as u64);
         let expires_at = proof_expiry.max(ttl_expiry);
+        let key = DataKey::Nullifier(proof_hash.clone());
         env.storage().persistent().set(
-            &DataKey::Nullifier(proof_hash.clone()),
+            &key,
             &NullifierRecord { schema_version, expires_at },
         );
+        // Extend the persistent entry to cover the full proof validity window.
+        let live_until = expires_at.saturating_sub(now);
+        ttl_config::extend_critical_ttl_for(&env, &key, live_until);
     }
 
     /// Inner verification logic for a single (subject, bundle) pair that
@@ -664,11 +758,12 @@ impl ZkEligibility {
         let eligibility_expires_at = expiry.min(
             env.ledger()
                 .timestamp()
-                .saturating_add(Self::nullifier_ttl(&env) as u64),
+                .saturating_add(Self::nullifier_ttl(env) as u64),
         );
-        env.storage()
-            .persistent()
-            .set(&DataKey::Eligibility(subject.clone()), &(true, eligibility_expires_at));
+        env.storage().persistent().set(
+            &DataKey::Eligibility(subject.clone()),
+            &(true, eligibility_expires_at, bundle.schema_version),
+        );
 
         env.events().publish(
             (symbol_short!("zk_ok"), subject.clone(), bundle.schema_version),
@@ -725,7 +820,9 @@ impl ZkEligibility {
         }
         let expiry = env.ledger().timestamp() + ADMIN_ROTATION_WINDOW;
         env.storage().persistent().set(&DataKey::PendingAdmin, &new_admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PendingAdmin);
         env.storage().persistent().set(&DataKey::RotationExpiry, &expiry);
+        ttl_config::extend_critical_ttl(&env, &DataKey::RotationExpiry);
         Ok(())
     }
 
@@ -753,6 +850,7 @@ impl ZkEligibility {
             return Err(Error::RotationExpired);
         }
         env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Admin);
         env.storage().persistent().remove(&DataKey::PendingAdmin);
         env.storage().persistent().remove(&DataKey::RotationExpiry);
         Ok(())

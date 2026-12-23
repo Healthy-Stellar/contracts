@@ -4,7 +4,10 @@
 extern crate std;
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String, Symbol, Vec};
+use soroban_sdk::{
+    testutils::{Address as _, Events},
+    Address, BytesN, Env, String, Symbol, Vec,
+};
 
 fn dummy_hash(env: &Env) -> BytesN<32> {
     BytesN::from_array(env, &[0u8; 32])
@@ -210,6 +213,68 @@ fn test_get_patient_implants_allows_implanting_provider() {
 
     let implants = client.get_patient_implants(&patient_id, &provider_id, &false);
     assert_eq!(implants.len(), 1);
+}
+
+#[test]
+fn test_get_patient_implants_allows_consented_provider() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let client = setup_client(&env);
+    let patient = Address::generate(&env);
+    let implanting_provider = Address::generate(&env);
+    let treating_provider = Address::generate(&env);
+    let manufacturer = Address::generate(&env);
+
+    let device_id = register_device_helper(&env, &client, &manufacturer);
+    client.implant_device(
+        &patient,
+        &get_udi(&client, device_id),
+        &implanting_provider,
+        &1700000000u64,
+        &String::from_str(&env, "Left Hip"),
+        &dummy_hash(&env),
+    );
+
+    client.grant_implant_access(&patient, &treating_provider, &0);
+    let implants = client.get_patient_implants(&patient, &treating_provider, &false);
+    assert_eq!(implants.len(), 1);
+}
+
+#[test]
+fn test_get_patient_implants_denies_expired_consent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
+
+    let client = setup_client(&env);
+    let patient = Address::generate(&env);
+    let provider = Address::generate(&env);
+    client.grant_implant_access(&patient, &provider, &2_000);
+
+    env.ledger().with_mut(|ledger| ledger.timestamp = 2_000);
+    let result = client.try_get_patient_implants(&patient, &provider, &false);
+    assert_eq!(result.unwrap_err().unwrap(), Error::NotAuthorized);
+}
+
+#[test]
+fn test_get_patient_implants_denies_revoked_consent() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let client = setup_client(&env);
+    let patient = Address::generate(&env);
+    let provider = Address::generate(&env);
+
+    client.grant_implant_access(&patient, &provider, &0);
+    assert!(client
+        .try_get_patient_implants(&patient, &provider, &false)
+        .is_ok());
+
+    client.revoke_implant_access(&patient, &provider);
+    let result = client.try_get_patient_implants(&patient, &provider, &false);
+    assert_eq!(result.unwrap_err().unwrap(), Error::NotAuthorized);
+    assert_eq!(env.events().all().len(), 2);
 }
 
 #[test]

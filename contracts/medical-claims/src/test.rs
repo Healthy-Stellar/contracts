@@ -1059,3 +1059,71 @@ fn test_integration_expired_insurer_returns_insurer_not_active() {
     assert!(insurer_due >= 0);
     assert!(patient_due >= 0);
 }
+
+// ── #1220: InvalidServiceDate / ClaimDisputed error variants ─────────────────
+
+#[test]
+fn test_submit_claim_future_service_date_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, provider, patient, insurer) = setup(&env);
+
+    let now = env.ledger().timestamp();
+    let future_service_date = now + 86_400;
+
+    let result = client.try_submit_claim(
+        &provider,
+        &patient,
+        &insurer,
+        &1,
+        &future_service_date,
+        &make_services(&env),
+        &diagnosis_hashes(&env),
+        &BytesN::from_array(&env, &[0; 32]),
+        &policy(&env),
+        &15000,
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidServiceDate)));
+}
+
+#[test]
+fn test_disputed_claim_rejects_insurer_and_patient_payments() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, provider, patient, insurer) = setup(&env);
+
+    let claim_id = client.submit_claim(
+        &provider,
+        &patient,
+        &insurer,
+        &1,
+        &100,
+        &make_services(&env),
+        &diagnosis_hashes(&env),
+        &BytesN::from_array(&env, &[0; 32]),
+        &policy(&env),
+        &15000,
+    );
+
+    client.adjudicate_claim(
+        &claim_id,
+        &insurer,
+        &approved_line(&env),
+        &Vec::new(&env),
+        &10000,
+        &2000,
+    );
+
+    client.mark_claim_disputed(&claim_id, &insurer);
+    assert_eq!(
+        client.get_claim(&claim_id).reconciliation_status,
+        ReconciliationStatus::Disputed
+    );
+
+    let insurer_result =
+        client.try_process_payment(&claim_id, &insurer, &1000, &1690100000, &reference_hash(&env, 8));
+    assert_eq!(insurer_result, Err(Ok(Error::ClaimDisputed)));
+
+    let patient_result = client.try_apply_patient_payment(&claim_id, &patient, &1000, &1690200000);
+    assert_eq!(patient_result, Err(Ok(Error::ClaimDisputed)));
+}
