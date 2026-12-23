@@ -17,6 +17,8 @@ MANIFEST_DIR="${MANIFEST_DIR:-${REPO_ROOT}/deployments}"
 LEDGERS_TO_EXTEND="${LEDGERS_TO_EXTEND:-535680}"  # ~1 year at 5s per ledger
 CRITICAL_THRESHOLD="${CRITICAL_THRESHOLD:-86400}"  # Alert if TTL < 1 day remaining
 DRY_RUN="${DRY_RUN:-false}"
+MANIFEST="${MANIFEST:-}"
+LIST_IDS_ONLY=false
 
 usage() {
     cat <<EOF
@@ -29,6 +31,8 @@ Options:
   --identity <name>             Stellar CLI source identity (default: STELLAR_IDENTITY or default)
   --ledgers-to-extend <count>   Ledgers to extend TTL (default: 535680, ~1 year)
   --critical-threshold <ledgers> Alert threshold (default: 86400, ~1 day)
+  --manifest <path>             Manifest to read (default: deployments/<network>.json)
+  --list-ids                    Print the contract IDs from the manifest, one per line, then exit
   --dry-run                     Show what would be extended without executing
   --cli-bin <binary>            Stellar CLI binary (default: stellar)
   -h, --help                    Show this help text
@@ -82,6 +86,18 @@ while [[ $# -gt 0 ]]; do
             CRITICAL_THRESHOLD="${1#*=}"
             shift
             ;;
+        --manifest)
+            MANIFEST="$2"
+            shift 2
+            ;;
+        --manifest=*)
+            MANIFEST="${1#*=}"
+            shift
+            ;;
+        --list-ids)
+            LIST_IDS_ONLY=true
+            shift
+            ;;
         --dry-run)
             DRY_RUN=true
             shift
@@ -106,12 +122,28 @@ require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
+# Print the contract IDs recorded in a deployment manifest, one per line.
+# The manifest schema (written by deploy_all.sh, documented in DEPLOYMENT.md)
+# keeps each deployed contract under .contracts.<crate>.contract_id; this is
+# the single parser for it, shared by the Extend TTLs workflow and CI.
 extract_contract_ids() {
     local manifest="$1"
     [[ -f "$manifest" ]] || die "Manifest not found: $manifest"
 
-    # Extract all contract IDs (format: C<55 chars> from Stellar contract addresses)
-    grep -Eo '"([^"]+)": "[C][A-Z2-7]{55}"' "$manifest" | sed 's/.*": "\([^"]*\)".*/\1/'
+    local invalid
+    invalid="$(jq -r '.contracts // {} | to_entries[]
+        | select((.value.contract_id // "") != "" and ((.value.contract_id | tostring) | test("^C[A-Z2-7]{55}$") | not))
+        | "\(.key)=\(.value.contract_id)"' "$manifest")" || die "Manifest is not valid JSON: $manifest"
+    if [[ -n "$invalid" ]]; then
+        while IFS= read -r entry; do
+            warn "Skipping malformed contract ID in manifest: $entry"
+        done <<< "$invalid"
+    fi
+
+    jq -r '.contracts // {} | to_entries[]
+        | .value.contract_id // empty
+        | tostring
+        | select(test("^C[A-Z2-7]{55}$"))' "$manifest"
 }
 
 extend_contract_ttl() {
@@ -189,10 +221,17 @@ check_ttl_threshold() {
     log "Recommend manual verification of TTL for: $contract_id"
 }
 
-require_cmd "$CLI_BIN"
+require_cmd jq
 
 cd "$REPO_ROOT"
-MANIFEST="${MANIFEST_DIR}/${NETWORK}.json"
+MANIFEST="${MANIFEST:-${MANIFEST_DIR}/${NETWORK}.json}"
+
+if [[ "$LIST_IDS_ONLY" == true ]]; then
+    extract_contract_ids "$MANIFEST"
+    exit 0
+fi
+
+require_cmd "$CLI_BIN"
 
 log "Extending TTLs for $NETWORK"
 log "Network: $NETWORK"
@@ -204,7 +243,7 @@ if [[ ! -f "$MANIFEST" ]]; then
     die "Manifest not found at: $MANIFEST"
 fi
 
-CONTRACT_IDS=($(extract_contract_ids "$MANIFEST"))
+mapfile -t CONTRACT_IDS < <(extract_contract_ids "$MANIFEST")
 
 if [[ ${#CONTRACT_IDS[@]} -eq 0 ]]; then
     die "No contract IDs found in manifest: $MANIFEST"

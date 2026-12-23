@@ -258,6 +258,24 @@ jobs:
       - name: Run access-control tests
         run: cargo test -p access-control --verbose
 
+  deploy-manifest-check:
+    name: Deployment Manifest Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Checks deploy_all.sh CONTRACTS against `cargo metadata` (every entry is
+      # a cdylib crate, every cdylib crate is deployed or excluded), runs the
+      # Extend TTLs ID parser on a fixture manifest, and generates a manifest
+      # with deploy_all.sh against a stub CLI to check the workflow gate,
+      # resume after a mid-list failure, no-op reruns and --force.
+      - name: Check deployment manifest pipeline
+        run: bash scripts/check-deploy-manifest.sh
+
   truncation-marker-check:
     name: Truncation Marker Check
     runs-on: ubuntu-latest

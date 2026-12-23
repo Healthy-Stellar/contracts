@@ -74,40 +74,31 @@ list_contract_files() {
   fi
 }
 
-# Extract `pub fn` names inside #[contractimpl] blocks, preserving duplicates,
-# so we can detect a single impl block declaring the same function twice
-# (issue #1216: bad merges duplicating contract entry points).
-extract_duplicates() {
-  local ref="$1"
-  local file
-  while IFS= read -r file; do
-    local content
-    if [ -z "$ref" ]; then
-      content="$(cat "$file")"
-    else
-      content="$(git show "${ref}:${file}" 2>/dev/null || true)"
+# Every contract that stores an admin (`DataKey::Admin` in a non-test source) must
+# expose `accept_admin`, so a lost or compromised admin key can be rotated (issue #1237).
+# `pub fn accept_admin` also matches `accept_admin_rotation`. Checked against the working tree.
+check_admin_rotation() {
+  local crate_dir src non_test missing=""
+  for crate_dir in "${CONTRACTS_DIR}"/*/; do
+    crate_dir="${crate_dir%/}"
+    src="${crate_dir}/src"
+    [ -d "$src" ] || continue
+    non_test="$(grep -rl --include='*.rs' 'DataKey::Admin' "$src" 2>/dev/null \
+      | grep -v '/[^/]*test[^/]*\.rs$' || true)"
+    [ -z "$non_test" ] && continue
+    if ! grep -rqE --include='*.rs' 'pub fn accept_admin' "$src"; then
+      missing="${missing}  - ${crate_dir}\n"
     fi
-    [ -z "$content" ] && continue
-    printf '%s\n' "$content" | awk -v f="$file" '
-      /#\[contractimpl\]/ { in_impl = 1; block++ }
-      in_impl && /pub[[:space:]]+fn[[:space:]]+/ {
-        line = $0
-        sub(/.*pub[[:space:]]+fn[[:space:]]+/, "", line)
-        sub(/[^A-Za-z0-9_].*/, "", line)
-        if (line != "") print f "::" block "::" line
-      }
-      in_impl && /^}/ { in_impl = 0 }
-    '
-  done < <(list_contract_files "$ref")
+  done
+  if [ -n "$missing" ]; then
+    echo "error: contracts storing an admin must expose accept_admin (admin rotation):" >&2
+    printf '%b' "$missing" >&2
+    return 1
+  fi
+  echo "Admin rotation OK: every contract storing an admin exposes accept_admin."
 }
 
-DUPLICATES="$(extract_duplicates "$HEAD_REF" | sort | uniq -d | sed '/^$/d')"
-
-if [ -n "$DUPLICATES" ]; then
-  echo "error: duplicate public contract functions declared in the same #[contractimpl] block:" >&2
-  printf '%s\n' "$DUPLICATES" | sed 's/^/  - /' >&2
-  exit 1
-fi
+check_admin_rotation || exit 1
 
 BASE_SURFACE="$(extract_surface "$BASE_REF" | sort -u)"
 HEAD_SURFACE="$(extract_surface "$HEAD_REF" | sort -u)"

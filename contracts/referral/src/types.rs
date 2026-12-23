@@ -7,6 +7,9 @@ pub enum Error {
     NotAuthorized = 1,
     ReferralNotFound = 2,
     InvalidStatusTransition = 3,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 4,
     ProviderNotRegistered = 5,
     AlreadyInitialized = 6,

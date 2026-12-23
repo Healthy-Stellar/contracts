@@ -330,7 +330,7 @@ git push
 1. Confirm `STELLAR_SECRET_KEY` is added under **Settings** → **Secrets and variables** → **Actions**
 2. Check the secret name is exactly `STELLAR_SECRET_KEY` (case-sensitive)
 3. Confirm the value starts with `S` (Stellar secret key format)
-4. The workflow imports this key with `stellar keys add deployer --secret-key "$STELLAR_SECRET_KEY"` — if the key is malformed, that step will fail
+4. The workflow imports this key with `stellar keys add deployer`, passing it through the `SOROBAN_SECRET_KEY` environment variable (never as a command-line argument) — if the key is malformed, that step will fail
 
 ---
 

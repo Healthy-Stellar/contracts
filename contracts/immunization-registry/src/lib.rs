@@ -9,8 +9,9 @@
 //!
 //! **Access Control Safeguards:** Immunization provider authentication required for record updates.
 //! Patient consent for vaccine record access. Public health authority access for epidemiological
-//! queries. Adverse event reporting restricted to authorized reporters. Registry data access
-//! controlled per role.
+//! queries. Adverse event reporting and reads restricted to the patient, the administering
+//! provider and the regulator; per-lot adverse event queries are regulator-only. Registry data
+//! access controlled per role.
 //!
 //! **Audit Controls:** Vaccine administration events logged with vaccine type, date, and provider.
 //! Series completion events tracked. Adverse event reports captured with severity. Population
@@ -22,8 +23,9 @@
 //! without removal.
 //!
 //! **Encryption/Integrity:** Vaccine type enumerations prevent invalid vaccines. Series status
-//! tracking prevents duplicate administrations. Adverse event records encrypted. Patient identity
-//! validated via address. Timestamps immutable once recorded.
+//! tracking prevents duplicate administrations. Adverse event records store only a hash of the
+//! encrypted off-chain description, a severity from a fixed set and a validated onset date.
+//! Patient identity validated via address. Timestamps immutable once recorded.
 
 #[cfg(test)]
 mod test;
@@ -32,13 +34,27 @@ mod types;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, Address, BytesN, Env, IntoVal, String, Symbol, Vec,
 };
-use types::{AdverseEvent, DataKey, Error, LastDose, VaccineRecord, VaccineSeries};
+use types::{
+    AdverseEvent, DataKey, Error, LastDose, LotAdverseEvent, VaccineRecord, VaccineSeries,
+};
 
 /// Maximum length of a lot number, in bytes.
 const MAX_LOT_LEN: usize = 64;
 
 /// Maximum number of patients returned by one `get_patients_by_lot` page.
 pub const MAX_LOT_PAGE: u32 = 100;
+
+/// Maximum number of adverse events that can be recorded per immunization.
+pub const MAX_ADVERSE_EVENTS: u32 = 20;
+
+/// Adverse-event severities accepted by `record_adverse_event`.
+pub const ADVERSE_EVENT_SEVERITIES: [&str; 4] = ["MILD", "MODERATE", "SEVERE", "LIFE_THREATENING"];
+
+fn is_valid_severity(env: &Env, severity: &Symbol) -> bool {
+    ADVERSE_EVENT_SEVERITIES
+        .iter()
+        .any(|s| *severity == Symbol::new(env, s))
+}
 
 /// Normalize a lot number so that `"EL9261"`, `"el9261 "` and `" El9261"`
 /// map to the same lot: trims surrounding ASCII whitespace and upper-cases
@@ -342,39 +358,37 @@ impl ImmunizationRegistry {
         Ok(())
     }
 
+    /// Record an adverse event following immunization `immunization_id`.
+    ///
+    /// - `reporter` must be the patient, the administering provider or the
+    ///   regulator.
+    /// - `description_hash` is the hash of (or reference to) the encrypted
+    ///   off-chain description; no free text is stored.
+    /// - `severity` must be one of `ADVERSE_EVENT_SEVERITIES`.
+    /// - `onset_date` must satisfy `administration_date <= onset_date <= now`.
+    /// - At most `MAX_ADVERSE_EVENTS` events can be recorded per immunization.
     pub fn record_adverse_event(
         env: Env,
         immunization_id: u64,
         reporter: Address,
-        event_description: String,
+        description_hash: BytesN<32>,
         severity: Symbol,
         onset_date: u64,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         reporter.require_auth();
 
-        let record_key = DataKey::ImmunizationRecord(immunization_id);
-        let record: VaccineRecord = env
-            .storage()
-            .persistent()
-            .get(&record_key)
-            .ok_or(Error::RecordNotFound)?;
-        ttl_config::extend_critical_ttl_if_exists(&env, &record_key);
-
-        let regulator: Option<Address> = env.storage().instance().get(&DataKey::Regulator);
-        let authorized = reporter == record.provider_id
-            || reporter == record.patient_id
-            || regulator.map(|r| reporter == r).unwrap_or(false);
-        if !authorized {
+        let record = Self::load_record(&env, immunization_id)?;
+        if !Self::is_record_party(&env, &record, &reporter) {
             return Err(Error::NotAuthorized);
         }
 
-        let event = AdverseEvent {
-            reporter: reporter.clone(),
-            event_description,
-            severity: severity.clone(),
-            onset_date,
-        };
+        if onset_date < record.administration_date || onset_date > env.ledger().timestamp() {
+            return Err(Error::InvalidOnsetDate);
+        }
+        if !is_valid_severity(&env, &severity) {
+            return Err(Error::InvalidSeverity);
+        }
 
         let adverse_events_key = DataKey::AdverseEvents(immunization_id);
         let mut events: Vec<AdverseEvent> = env
@@ -382,11 +396,43 @@ impl ImmunizationRegistry {
             .persistent()
             .get(&adverse_events_key)
             .unwrap_or(Vec::new(&env));
-        events.push_back(event);
+        if events.len() >= MAX_ADVERSE_EVENTS {
+            return Err(Error::TooManyAdverseEvents);
+        }
+
+        let event = AdverseEvent {
+            reporter: reporter.clone(),
+            description_hash,
+            severity: severity.clone(),
+            onset_date,
+        };
+        events.push_back(event.clone());
         env.storage()
             .persistent()
             .set(&adverse_events_key, &events);
         ttl_config::extend_critical_ttl(&env, &adverse_events_key);
+
+        // Per-lot index so the regulator can review reactions during a recall.
+        let lot = record.lot_number;
+        let lot_count_key = DataKey::LotAdverseEventCount(lot.clone());
+        let lot_count: u64 = env
+            .storage()
+            .persistent()
+            .get(&lot_count_key)
+            .unwrap_or(0);
+        let lot_event_key = DataKey::LotAdverseEventAt(lot, lot_count);
+        env.storage().persistent().set(
+            &lot_event_key,
+            &LotAdverseEvent {
+                immunization_id,
+                event,
+            },
+        );
+        ttl_config::extend_critical_ttl(&env, &lot_event_key);
+        env.storage()
+            .persistent()
+            .set(&lot_count_key, &(lot_count + 1));
+        ttl_config::extend_critical_ttl(&env, &lot_count_key);
 
         env.events().publish(
             (symbol_short!("adv_event"), immunization_id, reporter),
@@ -394,6 +440,110 @@ impl ImmunizationRegistry {
         );
 
         Ok(())
+    }
+
+    /// Return the adverse events recorded for `immunization_id`. Restricted to
+    /// the patient, the administering provider and the regulator.
+    pub fn get_adverse_events(
+        env: Env,
+        immunization_id: u64,
+        requester: Address,
+    ) -> Result<Vec<AdverseEvent>, Error> {
+        requester.require_auth();
+
+        let record = Self::load_record(&env, immunization_id)?;
+        if !Self::is_record_party(&env, &record, &requester) {
+            return Err(Error::NotAuthorized);
+        }
+
+        let adverse_events_key = DataKey::AdverseEvents(immunization_id);
+        let events: Vec<AdverseEvent> = env
+            .storage()
+            .persistent()
+            .get(&adverse_events_key)
+            .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &adverse_events_key);
+        Ok(events)
+    }
+
+    /// Return a page of the adverse events reported against doses from
+    /// `lot_number`, in the order they were recorded, starting at index
+    /// `cursor`. `limit` is capped at `MAX_LOT_PAGE`; use
+    /// `get_lot_adverse_event_count` to know when to stop. Regulator only.
+    pub fn get_adverse_events_by_lot(
+        env: Env,
+        lot_number: String,
+        requester: Address,
+        cursor: u64,
+        limit: u32,
+    ) -> Result<Vec<LotAdverseEvent>, Error> {
+        Self::require_regulator(&env, &requester)?;
+        let lot = normalize_lot(&env, &lot_number)?;
+
+        let lot_count_key = DataKey::LotAdverseEventCount(lot.clone());
+        let total: u64 = env
+            .storage()
+            .persistent()
+            .get(&lot_count_key)
+            .unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(&env, &lot_count_key);
+        let limit = if limit == 0 || limit > MAX_LOT_PAGE {
+            MAX_LOT_PAGE
+        } else {
+            limit
+        };
+        let end = total.min(cursor.saturating_add(limit as u64));
+
+        let mut events: Vec<LotAdverseEvent> = Vec::new(&env);
+        let mut i = cursor;
+        while i < end {
+            let lot_event_key = DataKey::LotAdverseEventAt(lot.clone(), i);
+            if let Some(event) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, LotAdverseEvent>(&lot_event_key)
+            {
+                ttl_config::extend_critical_ttl_if_exists(&env, &lot_event_key);
+                events.push_back(event);
+            }
+            i += 1;
+        }
+
+        Ok(events)
+    }
+
+    /// Number of adverse events reported against doses from `lot_number`.
+    /// Regulator only.
+    pub fn get_lot_adverse_event_count(
+        env: Env,
+        lot_number: String,
+        requester: Address,
+    ) -> Result<u64, Error> {
+        Self::require_regulator(&env, &requester)?;
+        let lot = normalize_lot(&env, &lot_number)?;
+        let key = DataKey::LotAdverseEventCount(lot);
+        let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
+        Ok(count)
+    }
+
+    fn load_record(env: &Env, immunization_id: u64) -> Result<VaccineRecord, Error> {
+        let record_key = DataKey::ImmunizationRecord(immunization_id);
+        let record: VaccineRecord = env
+            .storage()
+            .persistent()
+            .get(&record_key)
+            .ok_or(Error::RecordNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(env, &record_key);
+        Ok(record)
+    }
+
+    /// True if `addr` is the record's patient, its provider or the regulator.
+    fn is_record_party(env: &Env, record: &VaccineRecord, addr: &Address) -> bool {
+        let regulator: Option<Address> = env.storage().instance().get(&DataKey::Regulator);
+        *addr == record.provider_id
+            || *addr == record.patient_id
+            || regulator.map(|r| *addr == r).unwrap_or(false)
     }
 
     pub fn get_immunization_history(
