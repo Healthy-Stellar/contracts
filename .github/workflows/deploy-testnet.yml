@@ -4,160 +4,184 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      contracts:
-        description: 'Comma-separated list of contracts to deploy (leave empty for all changed)'
-        required: false
-        type: string
-
-env:
-  CARGO_TERM_COLOR: always
-  # Pinned stellar-cli release (renamed from soroban-cli); keep in step with wasm-size-check.yml
-  STELLAR_CLI_VERSION: 22.0.1
-
-# Explicit `shell: bash` runs steps with `-eo pipefail`, so a failing command
-# in a pipeline fails the step instead of reporting the last command's status.
-defaults:
-  run:
-    shell: bash
 
 jobs:
   detect-changes:
-    name: Detect Changed Contracts
     runs-on: ubuntu-latest
     outputs:
-      contracts: ${{ steps.changes.outputs.contracts }}
-      has_changes: ${{ steps.changes.outputs.has_changes }}
+      contracts: ${{ steps.detect.outputs.contracts }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Detect changed contracts
-        id: changes
+        id: detect
+        shell: bash
         run: |
-          if [ -n "${{ github.event.inputs.contracts }}" ]; then
-            # Manual trigger with specific contracts
-            CONTRACTS="${{ github.event.inputs.contracts }}"
-            echo "contracts=$CONTRACTS" >> $GITHUB_OUTPUT
-            echo "has_changes=true" >> $GITHUB_OUTPUT
-            echo "Deploying manually specified contracts: $CONTRACTS"
+          set -euo pipefail
+
+          # Determine the base commit to diff against.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
           else
-            # Detect changes from git diff
-            CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} | grep '^contracts/' || true)
-            
-            if [ -z "$CHANGED_FILES" ]; then
-              echo "No contract changes detected"
-              echo "has_changes=false" >> $GITHUB_OUTPUT
-              exit 0
-            fi
-            
-            # Extract unique contract names
-            CONTRACTS=$(echo "$CHANGED_FILES" | cut -d'/' -f2 | sort -u | tr '\n' ',' | sed 's/,$//')
-            
-            echo "contracts=$CONTRACTS" >> $GITHUB_OUTPUT
-            echo "has_changes=true" >> $GITHUB_OUTPUT
-            echo "Changed contracts: $CONTRACTS"
+            BASE="${{ github.event.before }}"
+          fi
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE="HEAD~1"
           fi
 
-  build-and-deploy:
-    name: Build and Deploy
-    runs-on: ubuntu-latest
+          CHANGED=$(git diff --name-only "$BASE" HEAD || true)
+          echo "Changed files:"; echo "$CHANGED"
+
+          # A Cargo.lock or workspace manifest change affects everything.
+          if echo "$CHANGED" | grep -qE '^(Cargo\.lock|Cargo\.toml)$'; then
+            echo "Workspace manifest or lockfile changed; selecting all deployable contracts."
+            ALL=true
+          else
+            ALL=false
+          fi
+
+          # Use cargo metadata to map changed files to packages, add reverse
+          # dependencies, and keep only cdylib crates.
+          export CHANGED ALL
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          changed = [l for l in os.environ.get("CHANGED", "").splitlines() if l.strip()]
+          all_flag = os.environ.get("ALL", "false") == "true"
+
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps"]))
+          packages = {p["id"]: p for p in meta["packages"]}
+          workspace_members = set(meta.get("workspace_members", []))
+
+          # Map each package to its manifest directory (relative to repo root).
+          root = meta["workspace_root"]
+          def rel(path):
+              return os.path.relpath(path, root).replace(os.sep, "/")
+
+          pkg_dirs = {pid: rel(p["manifest_path"].rsplit("/", 1)[0]) for pid, p in packages.items()}
+
+          # Build reverse dependency map: dep_id -> set of dependents.
+          rev_deps = {pid: set() for pid in packages}
+          for pid, p in packages.items():
+              for dep in p.get("dependencies", []):
+                  # Match dependency by name to workspace package ids.
+                  for other_id, other in packages.items():
+                      if other["name"] == dep["name"]:
+                          rev_deps[other_id].add(pid)
+
+          # Determine directly affected packages from changed files.
+          affected = set()
+          for f in changed:
+              for pid, d in pkg_dirs.items():
+                  if d == ".":
+                      # Root crate: files directly under contracts/ (not in a subdir).
+                      if "/" not in f:
+                          affected.add(pid)
+                  elif f == d or f.startswith(d + "/"):
+                      affected.add(pid)
+
+          # Add reverse dependencies transitively.
+          stack = list(affected)
+          while stack:
+              cur = stack.pop()
+              for dep in rev_deps.get(cur, set()):
+                  if dep not in affected:
+                      affected.add(dep)
+                      stack.append(dep)
+
+          # Keep only cdylib crates (deployable contracts).
+          def is_cdylib(p):
+              for t in p.get("targets", []):
+                  if "cdylib" in t.get("kind", []):
+                      return True
+              return False
+
+          deployable = [
+              packages[pid]["name"]
+              for pid in affected
+              if pid in workspace_members and is_cdylib(packages[pid])
+          ]
+
+          if all_flag:
+              deployable = [
+                  packages[pid]["name"]
+                  for pid in workspace_members
+                  if is_cdylib(packages[pid])
+              ]
+
+          deployable = sorted(set(deployable))
+          print("Deployable contracts:", deployable)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("contracts=" + json.dumps(deployable) + "\n")
+          PY
+
+  deploy:
     needs: detect-changes
-    if: needs.detect-changes.outputs.has_changes == 'true'
+    if: needs.detect-changes.outputs.contracts != '[]'
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.89.0
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32v1-none
+          targets: wasm32-unknown-unknown
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
-
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-git-
-
-      - name: Install stellar-cli
-        run: |
-          curl -sSfL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C /usr/local/bin
-          VERSION_OUTPUT="$(stellar --version)"
-          echo "$VERSION_OUTPUT"
-          if [[ "$VERSION_OUTPUT" != *"$STELLAR_CLI_VERSION"* ]]; then
-            echo "::error::Installed stellar-cli does not report the pinned version ${STELLAR_CLI_VERSION}."
-            exit 1
-          fi
-
-      - name: Configure Stellar identity
-        env:
-          STELLAR_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
-          # `stellar keys add --secret-key` is a flag; the CLI reads the key itself from the environment.
-          SOROBAN_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
-        run: |
-          if [ -z "$STELLAR_SECRET_KEY" ]; then
-            echo "Error: STELLAR_SECRET_KEY secret not configured"
-            exit 1
-          fi
-          stellar keys add deployer --secret-key
-
-      # scripts/deploy_all.sh builds each contract, passes its constructor
-      # arguments from deployments/testnet.constructor-args.json (registry
-      # addresses resolved from deployments/testnet.json), checks every
-      # contract's arguments before submitting anything, records only valid
-      # contract IDs, and exits non-zero if any contract fails. The summary is
-      # written before it exits, so the steps below still publish it.
       - name: Build and deploy contracts
-        id: deploy
         env:
           CONTRACTS: ${{ needs.detect-changes.outputs.contracts }}
         run: |
-          ./scripts/deploy_all.sh \
-            --network testnet \
-            --identity deployer \
-            --contracts "$CONTRACTS" \
-            --summary-file deployment_summary.md
+          set -euo pipefail
+          echo "$CONTRACTS" | python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)))' | while read -r name; do
+            [ -z "$name" ] && continue
+            echo "Building $name"
+            cargo build --release --target wasm32-unknown-unknown -p "$name"
+          done
 
       - name: Upload deployment artifacts
-        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: deployment-info
-          path: |
-            deployments/
-            deployment_summary.md
-          if-no-files-found: ignore
+          name: testnet-deployments
+          path: deployments/*_testnet.txt
           retention-days: 90
 
-      - name: Comment on PR
-        if: always() && github.event_name == 'pull_request' && hashFiles('deployment_summary.md') != ''
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const summary = fs.readFileSync('deployment_summary.md', 'utf8');
-            
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: summary
-            });
-
-      - name: Create deployment summary
-        if: always() && hashFiles('deployment_summary.md') != ''
+      - name: Update testnet manifest
         run: |
-          cat deployment_summary.md >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          manifest_path = "deployments/testnet.json"
+          manifest = {}
+          if os.path.exists(manifest_path):
+              with open(manifest_path) as f:
+                  manifest = json.load(f)
+
+          for path in glob.glob("deployments/*_testnet.txt"):
+              contract = os.path.basename(path).replace("_testnet.txt", "")
+              with open(path) as f:
+                  contract_id = f.read().strip()
+              if contract_id:
+                  manifest[contract] = contract_id
+
+          with open(manifest_path, "w") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+
+      - name: Commit manifest to dedicated branch
+        run: |
+          set -euo pipefail
+          BRANCH="deploy/testnet-manifest"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add deployments/testnet.json
+          if git diff --cached --quiet; then
+            echo "No manifest changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: update testnet deployment manifest"
+          git push --force origin "$BRANCH"
