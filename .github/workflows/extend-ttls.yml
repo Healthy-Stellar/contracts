@@ -1,23 +1,30 @@
 name: Extend Contract TTLs
 
 on:
-  # Weekly: every Monday at 06:00 UTC. Contract code bumps instance and
-  # critical entries on every write (ttl_config::extend_instance_ttl), but
-  # contracts that are not called for months still need this off-chain bump.
+  # Daily TTL health check (12:00 UTC) + weekly extension (Monday 06:00 UTC).
+  # Contract code bumps instance and critical entries on every write
+  # (ttl_config::extend_instance_ttl), but contracts that are not called for
+  # months still need this off-chain monitoring and bump.
   # Failures open/update a tracking issue (see the `alert-on-failure` job).
   schedule:
+    - cron: "0 12 * * *"
     - cron: "0 6 * * 1"
-  # Manual trigger for ad-hoc extension.
+  # Manual trigger for ad-hoc check or extension.
   workflow_dispatch:
     inputs:
       network:
-        description: "Network to extend TTLs on (testnet or mainnet)"
+        description: "Network to check/extend TTLs on (testnet or mainnet)"
         required: false
         default: "mainnet"
         type: choice
         options:
           - mainnet
           - testnet
+      check_only:
+        description: "Only check TTLs against critical threshold without extending"
+        required: false
+        default: false
+        type: boolean
       ledgers_to_extend:
         description: "Number of ledgers to extend TTLs by (empty = DEFAULT_LEDGERS_TO_EXTEND in scripts/ttl-defaults.sh, ~120 days)"
         required: false
@@ -51,6 +58,7 @@ jobs:
     outputs:
       network: ${{ steps.pick-network.outputs.network }}
       deployed: ${{ steps.check-manifest.outputs.deployed }}
+      mode: ${{ steps.pick-mode.outputs.mode }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,12 +67,24 @@ jobs:
         id: pick-network
         run: |
           NETWORK="${{ github.event.inputs.network }}"
-          # Default to mainnet for the scheduled run.
+          # Default to mainnet for scheduled runs.
           if [ -z "$NETWORK" ]; then
             NETWORK="mainnet"
           fi
           echo "network=${NETWORK}" >> "$GITHUB_OUTPUT"
           echo "Target network: ${NETWORK}"
+
+      - name: Resolve run mode
+        id: pick-mode
+        run: |
+          if [ "${{ github.event.inputs.check_only }}" = "true" ] || \
+             { [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "0 12 * * *" ]; }; then
+            MODE="check-only"
+          else
+            MODE="extend"
+          fi
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "Run mode: ${MODE}"
 
       - name: Check manifest exists and is complete
         id: check-manifest
@@ -84,10 +104,10 @@ jobs:
           # The manifest MUST have status == "complete" (schema: DEPLOYMENT.md,
           # written by scripts/deploy_all.sh).
           STATUS=$(jq -r '.status // ""' "$MANIFEST")
-          # A scheduled run before the first deployment has nothing to extend:
-          # skip quietly instead of failing (and alerting) every week.
+          # A scheduled run before the first deployment has nothing to check/extend:
+          # skip quietly instead of failing (and alerting) every day/week.
           if [ "${{ github.event_name }}" = "schedule" ] && [ "$STATUS" = "not-yet-deployed" ]; then
-            echo "::notice::Manifest '${MANIFEST}' is marked not-yet-deployed; skipping scheduled TTL extension."
+            echo "::notice::Manifest '${MANIFEST}' is marked not-yet-deployed; skipping scheduled TTL run."
             echo "deployed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -102,15 +122,34 @@ jobs:
           echo "Manifest '${MANIFEST}' is present and complete."
 
   # ──────────────────────────────────────────────────────────────────────────
-  # extend-ttls: Enumerate deployed contracts from the manifest and bump the
-  # TTLs of their instance entries and of each distinct WASM code entry.
-  # Only runs when ttl-monitoring passes (manifest verified complete).
+  # check-ttls: Daily read-only RPC TTL check (--check-only). Alerts when any
+  # contract's instance liveUntilLedgerSeq drops below CRITICAL_THRESHOLD.
+  # ──────────────────────────────────────────────────────────────────────────
+  check-ttls:
+    name: Check TTLs on ${{ needs.ttl-monitoring.outputs.network }}
+    runs-on: ubuntu-latest
+    needs: ttl-monitoring
+    if: needs.ttl-monitoring.outputs.deployed == 'true' && needs.ttl-monitoring.outputs.mode == 'check-only'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check contract instance TTLs via RPC
+        env:
+          NETWORK: ${{ needs.ttl-monitoring.outputs.network }}
+        run: |
+          ./scripts/extend-ttls.sh --network "$NETWORK" --check-only
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # extend-ttls: Enumerate deployed contracts from the manifest, verify TTLs
+  # before bumping, and bump the TTLs of their instance entries and of each
+  # distinct WASM code entry.
   # ──────────────────────────────────────────────────────────────────────────
   extend-ttls:
     name: Extend TTLs on ${{ needs.ttl-monitoring.outputs.network }}
     runs-on: ubuntu-latest
     needs: ttl-monitoring
-    if: needs.ttl-monitoring.outputs.deployed == 'true'
+    if: needs.ttl-monitoring.outputs.deployed == 'true' && needs.ttl-monitoring.outputs.mode == 'extend'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -141,121 +180,28 @@ jobs:
           fi
           stellar keys add extender --secret-key
 
-      - name: Extend TTLs for all deployed contracts
+      - name: Check and extend TTLs for all deployed contracts
         env:
           NETWORK: ${{ needs.ttl-monitoring.outputs.network }}
           LEDGERS_TO_EXTEND: ${{ github.event.inputs.ledgers_to_extend }}
         run: |
-          # Same default as scripts/extend-ttls.sh (defined once in scripts/ttl-defaults.sh).
           source scripts/ttl-defaults.sh
           LEDGERS_TO_EXTEND="${LEDGERS_TO_EXTEND:-$DEFAULT_LEDGERS_TO_EXTEND}"
-          export MANIFEST="deployments/${NETWORK}.json"
-
-          # Extract contract IDs - skip metadata keys that start with "_".
-          CONTRACT_IDS=$(python3 - <<'EOF'
-          import json, sys, os
-          with open(os.environ["MANIFEST"]) as f:
-              d = json.load(f)
-          ids = [v for k, v in d.items() if not k.startswith("_") and v]
-          print("\n".join(ids))
-          EOF
-          )
-
-          if [ -z "$CONTRACT_IDS" ]; then
-            echo "No contract IDs found in manifest — nothing to extend."
-            exit 0
-          fi
-
-          echo "Extending TTLs by ${LEDGERS_TO_EXTEND} ledgers on ${NETWORK}."
-
-          FAILED=0
-          SUCCEEDED=0
-          FAILED_CONTRACTS=""
-          # The instance and the WASM code are separate ledger entries with
-          # separate TTLs; `--id` alone only extends the instance. Collect the
-          # on-chain WASM hash of every contract and extend each distinct
-          # code entry once with `--wasm-hash`.
-          WASM_HASHES=""
-          while IFS= read -r contract_id; do
-            echo "Extending instance TTL for contract: ${contract_id}"
-            if stellar contract extend \
-              --id "$contract_id" \
-              --source extender \
-              --network "$NETWORK" \
-              --ledgers-to-extend "$LEDGERS_TO_EXTEND"; then
-              SUCCEEDED=$((SUCCEEDED + 1))
-            else
-              echo "::warning::Failed to extend instance TTL for ${contract_id}"
-              FAILED=$((FAILED + 1))
-              FAILED_CONTRACTS="${FAILED_CONTRACTS}instance ${contract_id}\n"
-            fi
-
-            WASM_FILE="$(mktemp)"
-            if stellar contract fetch \
-              --id "$contract_id" \
-              --network "$NETWORK" \
-              --out-file "$WASM_FILE" >/dev/null && [ -s "$WASM_FILE" ]; then
-              WASM_HASH="$(sha256sum "$WASM_FILE" | awk '{print $1}')"
-              echo "Contract ${contract_id} uses WASM hash ${WASM_HASH}"
-              WASM_HASHES="${WASM_HASHES}${WASM_HASH}"$'\n'
-            else
-              echo "::warning::Failed to fetch on-chain WASM for ${contract_id}; code entry not extended"
-              FAILED=$((FAILED + 1))
-              FAILED_CONTRACTS="${FAILED_CONTRACTS}code (fetch) ${contract_id}\n"
-            fi
-            rm -f "$WASM_FILE"
-          done <<< "$CONTRACT_IDS"
-
-          CODE_SUCCEEDED=0
-          UNIQUE_HASHES="$(printf '%s' "$WASM_HASHES" | sort -u | sed '/^$/d')"
-          if [ -n "$UNIQUE_HASHES" ]; then
-            while IFS= read -r wasm_hash; do
-              echo "Extending code TTL for WASM hash: ${wasm_hash}"
-              if stellar contract extend \
-                --wasm-hash "$wasm_hash" \
-                --source extender \
-                --network "$NETWORK" \
-                --ledgers-to-extend "$LEDGERS_TO_EXTEND"; then
-                CODE_SUCCEEDED=$((CODE_SUCCEEDED + 1))
-              else
-                echo "::warning::Failed to extend code TTL for WASM hash ${wasm_hash}"
-                FAILED=$((FAILED + 1))
-                FAILED_CONTRACTS="${FAILED_CONTRACTS}code ${wasm_hash}\n"
-              fi
-            done <<< "$UNIQUE_HASHES"
-          fi
-
-          echo "### TTL Extension Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Network: \`${NETWORK}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Ledgers to extend: \`${LEDGERS_TO_EXTEND}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Instances succeeded: ${SUCCEEDED}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Code entries succeeded: ${CODE_SUCCEEDED}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Failed (instance + code): ${FAILED}" >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$FAILED" -gt 0 ]; then
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "#### Entries that failed" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            printf "%b" "$FAILED_CONTRACTS" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::${FAILED} instance or code entry extension(s) failed."
-            echo "::error::Re-run this workflow manually (workflow_dispatch) to retry the failed contracts."
-            exit 1
-          fi
-
-          echo "All contract instance and code TTLs extended successfully."
+          ./scripts/extend-ttls.sh \
+            --network "$NETWORK" \
+            --identity extender \
+            --ledgers-to-extend "$LEDGERS_TO_EXTEND"
 
   # ──────────────────────────────────────────────────────────────────────────
-  # alert-on-failure: Any failure (manifest gate or extension) opens a
-  # tracking issue, or comments on the open one, so a silently failing
-  # schedule cannot let contracts drift into archival (#580, #632, #701).
+  # alert-on-failure: Any failure (manifest gate, TTL threshold check, or
+  # extension) opens a tracking issue, or comments on the open one, so a
+  # silently failing schedule cannot let contracts drift into archival (#580, #632, #701).
   # ──────────────────────────────────────────────────────────────────────────
   alert-on-failure:
-    name: Alert on TTL extension failure
+    name: Alert on TTL check/extension failure
     runs-on: ubuntu-latest
-    needs: [ttl-monitoring, extend-ttls]
-    if: failure()
+    needs: [ttl-monitoring, check-ttls, extend-ttls]
+    if: always() && (needs.ttl-monitoring.result == 'failure' || needs.check-ttls.result == 'failure' || needs.extend-ttls.result == 'failure')
     steps:
       - name: Open or update tracking issue
         env:
@@ -263,9 +209,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           NETWORK: ${{ needs.ttl-monitoring.outputs.network || github.event.inputs.network || 'mainnet' }}
+          MODE: ${{ needs.ttl-monitoring.outputs.mode || 'extend' }}
         run: |
           TITLE="Extend Contract TTLs failed (${NETWORK})"
-          BODY="The \`Extend Contract TTLs\` workflow failed on \`${NETWORK}\` at $(date -u +%Y-%m-%dT%H:%M:%SZ).
+          BODY="The \`Extend Contract TTLs\` workflow (mode: \`${MODE}\`) failed on \`${NETWORK}\` at $(date -u +%Y-%m-%dT%H:%M:%SZ).
 
           Run: ${RUN_URL}
 

@@ -152,3 +152,147 @@ compgen -G "${MANIFEST}.bak.*" >/dev/null || fail "--force did not back up the e
 [[ "$(deploy_count)" -eq $((before_count + total)) ]] || fail "--force did not redeploy every contract"
 
 log "all deployment manifest checks passed"
+
+# ── 5. TTL threshold check & --check-only (issue #1313) ──────────────────────
+log "checking extend-ttls.sh TTL threshold logic and --check-only mode"
+
+TTL_MANIFEST="${WORK_DIR}/ttl-manifest.json"
+CID_OK="CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+CID_LOW="CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD23A"
+
+cat > "$TTL_MANIFEST" <<EOF
+{
+  "status": "complete",
+  "contracts": {
+    "healthy_contract": { "contract_id": "${CID_OK}" },
+    "low_ttl_contract": { "contract_id": "${CID_LOW}" }
+  }
+}
+EOF
+
+RPC_PORT_FILE="${WORK_DIR}/rpc.port"
+RPC_MODE_FILE="${WORK_DIR}/rpc.mode"
+RPC_CALLS_FILE="${WORK_DIR}/rpc.calls"
+: > "$RPC_CALLS_FILE"
+echo "healthy" > "$RPC_MODE_FILE"
+
+python3 - "$RPC_PORT_FILE" "$RPC_MODE_FILE" "$RPC_CALLS_FILE" <<'PY' &
+import base64
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port_file, mode_file, calls_file = sys.argv[1:4]
+
+def key_for(cid):
+    raw = base64.b32decode(cid)
+    return base64.b64encode(
+        b"\x00\x00\x00\x06\x00\x00\x00\x01" + raw[1:33] + b"\x00\x00\x00\x13\x00\x00\x00\x01"
+    ).decode("ascii")
+
+CID_OK = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+CID_LOW = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD23A"
+KEY_OK = key_for(CID_OK)
+KEY_LOW = key_for(CID_LOW)
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        method = body.get("method")
+        with open(calls_file, "a", encoding="utf-8") as f:
+            f.write(f"rpc:{method}\n")
+
+        with open(mode_file, "r", encoding="utf-8") as f:
+            mode = f.read().strip()
+
+        if method == "getLatestLedger":
+            result = {"sequence": 1000000}
+        elif method == "getLedgerEntries":
+            keys = body.get("params", {}).get("keys", [])
+            entries = []
+            for k in keys:
+                if k == KEY_OK:
+                    entries.append({"key": k, "xdr": "AAAA", "liveUntilLedgerSeq": 1200000})
+                elif k == KEY_LOW:
+                    live_until = 1200000 if mode == "healthy" else 1010000
+                    entries.append({"key": k, "xdr": "AAAA", "liveUntilLedgerSeq": live_until})
+            result = {"entries": entries, "latestLedger": 1000000}
+        else:
+            result = {}
+
+        resp = json.dumps({"jsonrpc": "2.0", "id": body.get("id", 1), "result": result}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+RPC_PID=$!
+trap 'kill "$RPC_PID" 2>/dev/null || true; rm -rf "$WORK_DIR"' EXIT
+
+for _ in $(seq 1 50); do
+    [[ -s "$RPC_PORT_FILE" ]] && break
+    sleep 0.1
+done
+[[ -s "$RPC_PORT_FILE" ]] || fail "mock RPC server did not start"
+MOCK_RPC_URL="http://127.0.0.1:$(cat "$RPC_PORT_FILE")"
+
+# 5a. --check-only succeeds when all TTLs exceed --critical-threshold (86400)
+echo "healthy" > "$RPC_MODE_FILE"
+"$EXTEND_TTLS" \
+    --manifest "$TTL_MANIFEST" \
+    --rpc-url "$MOCK_RPC_URL" \
+    --critical-threshold 86400 \
+    --check-only || fail "extend-ttls.sh --check-only failed when all TTLs were healthy"
+
+# 5b. --check-only fails when a contract TTL is below --critical-threshold
+echo "critical" > "$RPC_MODE_FILE"
+if "$EXTEND_TTLS" \
+    --manifest "$TTL_MANIFEST" \
+    --rpc-url "$MOCK_RPC_URL" \
+    --critical-threshold 86400 \
+    --check-only; then
+    fail "extend-ttls.sh --check-only succeeded despite a contract TTL below --critical-threshold"
+fi
+
+# 5c. Normal extend checks TTL BEFORE calling stellar contract extend
+: > "$RPC_CALLS_FILE"
+echo "healthy" > "$RPC_MODE_FILE"
+EXTEND_STUB="${WORK_DIR}/stellar-extend-stub"
+cat > "$EXTEND_STUB" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-} \${2:-}" == "contract extend" ]]; then
+    echo "cli:extend" >> "${RPC_CALLS_FILE}"
+elif [[ "\${1:-} \${2:-}" == "contract fetch" ]]; then
+    out=""
+    while [[ \$# -gt 0 ]]; do
+        if [[ "\$1" == "--out-file" ]]; then out="\$2"; break; fi
+        shift
+    done
+    printf 'stub-wasm' > "\$out"
+fi
+EOF
+chmod +x "$EXTEND_STUB"
+
+"$EXTEND_TTLS" \
+    --manifest "$TTL_MANIFEST" \
+    --rpc-url "$MOCK_RPC_URL" \
+    --critical-threshold 86400 \
+    --cli-bin "$EXTEND_STUB" || fail "extend-ttls.sh failed in normal check-and-extend mode"
+
+first_extend_line="$(grep -n '^cli:extend$' "$RPC_CALLS_FILE" | head -n1 | cut -d: -f1)"
+first_rpc_entry_line="$(grep -n '^rpc:getLedgerEntries$' "$RPC_CALLS_FILE" | head -n1 | cut -d: -f1)"
+[[ -n "$first_extend_line" && -n "$first_rpc_entry_line" && "$first_rpc_entry_line" -lt "$first_extend_line" ]] \
+    || fail "expected getLedgerEntries TTL check to run before contract extend"
+
+log "all deployment manifest and TTL threshold checks passed"
