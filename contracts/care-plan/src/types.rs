@@ -1,5 +1,5 @@
 use shared::privacy::EncryptedEnvelopeRef;
-use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, Vec};
+use soroban_sdk::{contracterror, contracttype, Address, BytesN, Symbol, Vec};
 
 // -----------------------------------------------------------------------
 // Error types
@@ -84,8 +84,10 @@ pub enum CarePlanStatus {
 pub struct ProgressEntry {
     pub goal_id: u64,
     pub patient_id: Address,
-    pub current_value: String,
-    pub progress_note: String,
+    /// Encrypted reference to the patient-entered value; never plaintext.
+    pub current_value: EncryptedEnvelopeRef,
+    /// Encrypted reference to the patient-entered note; never plaintext.
+    pub progress_note: EncryptedEnvelopeRef,
     pub recorded_date: u64,
 }
 
@@ -95,13 +97,15 @@ pub struct ProgressEntry {
 pub struct CareGoal {
     pub goal_id: u64,
     pub care_plan_id: u64,
-    pub description: String,
-    pub target_value: Option<String>,
+    /// Encrypted reference to the goal description.
+    pub description: EncryptedEnvelopeRef,
+    /// Encrypted reference to the target value (e.g. an HbA1c threshold).
+    pub target_value: Option<EncryptedEnvelopeRef>,
     pub target_date: u64,
     pub priority: Symbol,
     pub status: GoalStatus,
     pub achievement_date: Option<u64>,
-    pub outcome_notes: Option<String>,
+    pub outcome_notes: Option<EncryptedEnvelopeRef>,
     pub created_by: Address,
     pub created_at: u64,
 }
@@ -113,8 +117,10 @@ pub struct Intervention {
     pub intervention_id: u64,
     pub care_plan_id: u64,
     pub intervention_type: Symbol,
-    pub description: String,
-    pub frequency: String,
+    /// Encrypted reference to the intervention description.
+    pub description: EncryptedEnvelopeRef,
+    /// Encrypted reference to the intervention frequency.
+    pub frequency: EncryptedEnvelopeRef,
     /// patient | provider | caregiver
     pub responsible_party: Symbol,
     pub assigned_by: Address,
@@ -129,10 +135,12 @@ pub struct Barrier {
     pub care_plan_id: u64,
     pub reporter: Address,
     pub barrier_type: Symbol,
-    pub description: String,
+    /// Encrypted reference to the barrier description (may describe social circumstances).
+    pub description: EncryptedEnvelopeRef,
     pub identified_date: u64,
     pub resolved: bool,
-    pub resolution: Option<String>,
+    /// Encrypted reference to the resolution note.
+    pub resolution: Option<EncryptedEnvelopeRef>,
     pub resolution_date: Option<u64>,
     pub resolved_by: Option<Address>,
 }
@@ -148,7 +156,8 @@ pub struct CareReview {
     pub review_type: Symbol,
     pub conducted: bool,
     pub review_notes_hash: Option<BytesN<32>>,
-    pub plan_modifications: Vec<String>,
+    /// Encrypted references to the modifications made at this review.
+    pub plan_modifications: Vec<EncryptedEnvelopeRef>,
     pub continue_plan: bool,
     pub conducted_by: Option<Address>,
     pub conducted_at: Option<u64>,
@@ -161,7 +170,8 @@ pub struct CareTeamMember {
     pub care_plan_id: u64,
     pub team_member: Address,
     pub role: Symbol,
-    pub responsibilities: Vec<String>,
+    /// Encrypted references to the member's responsibilities.
+    pub responsibilities: Vec<EncryptedEnvelopeRef>,
     pub assigned_by: Address,
     pub assigned_at: u64,
 }

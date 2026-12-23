@@ -7,21 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### financial-records — API restored to the pre-#1059 surface (#1235)
+### care-plan — encrypted clinical content after creation (#1239)
 
 #### Changed
-- **BREAKING:** The `#1059` build fix replaced the contract with a different API. That API is
-  reverted to the original surface: `add_financial_record`, `get_financial_records`,
-  `get_records_by_date_range`, `get_records_by_type`, `grant_access`, `revoke_access`,
-  `deregister_patient(owner, max_items)`. The `initialize`, `create_record`, `get_record`,
-  `update_record_status`, `record_payment`, `submit_claim`, `process_claim`, `has_access`,
-  `get_patient_records` and `set_paused` entry points are removed. Any frontend built on the
-  `#1059` API must be ported.
-- `deregister_patient` takes a `max_items` budget and must be called repeatedly until it returns `0`.
-- Every read (`get_financial_records`, `get_records_by_date_range`, `get_records_by_type`) now
-  calls `caller.require_auth()` and requires the owner or an active grant.
-- Grant and revoke events are published as `grant` and `revoke`. Each successful read emits
-  `rec_read` (reader, patient).
+- **BREAKING:** Schema version bumped to `2` (`SCHEMA_VERSION`, exposed via `get_schema_version`).
+  Clinical free text is no longer stored as plaintext `String`s in ledger state; it is stored as
+  `EncryptedEnvelopeRef` and validated with `validate_encrypted_ref`. Malformed refs are rejected
+  with `InvalidEncryptedRef`.
+  - `CareGoal`: `description`, `target_value`, `outcome_notes` → `EncryptedEnvelopeRef` (`Option` where optional).
+  - `ProgressEntry`: `current_value`, `progress_note` → `EncryptedEnvelopeRef`.
+  - `Intervention`: `description`, `frequency` → `EncryptedEnvelopeRef`.
+  - `Barrier`: `description`, `resolution` → `EncryptedEnvelopeRef` (`resolution` optional).
+  - `CareReview`: `plan_modifications` → `Vec<EncryptedEnvelopeRef>`.
+  - `CareTeamMember`: `responsibilities` → `Vec<EncryptedEnvelopeRef>`.
+- Affected entry points: `add_care_goal`, `add_intervention`, `record_goal_progress`,
+  `mark_goal_achieved`, `add_barrier`, `resolve_barrier`, `conduct_care_plan_review`,
+  `assign_care_team_member`.
+- Coded fields (`intervention_type`, `barrier_type`, `priority`, `plan_type`, `role`) remain in the clear.
+
+#### Migration
+- v1 plan state holding plaintext strings cannot be read by v2 types. Re-encrypt and re-create
+  affected goals, interventions, barriers and team assignments under v2 before cutover, or
+  deploy a fresh contract instance. No in-place migration entry point is provided.
 
 ### workspace — `initialize` replaced by `__constructor` (#949)
 

@@ -30,7 +30,7 @@ mod types;
 mod test;
 
 use shared::privacy::{validate_encrypted_ref, EncryptedEnvelopeRef};
-use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, String, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, Symbol, Vec};
 use storage::*;
 use types::*;
 
@@ -50,6 +50,12 @@ pub const MAX_PLAN_ITEMS: u32 = 50;
 pub const ROLE_COORDINATOR: &str = "coordinator";
 /// Care-team role allowed to manage goals and reviews, but not the team.
 pub const ROLE_PHYSICIAN: &str = "physician";
+
+/// Schema version of the persisted care-plan state.
+///
+/// v1 stored goal, intervention, progress, barrier, review and team free text as plaintext
+/// `String`s. v2 stores all of it as `EncryptedEnvelopeRef`s; only coded fields remain in the clear.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Classes of action on a care plan, each gated by the caller's role.
 enum PlanAction {
@@ -99,10 +105,15 @@ fn can_perform(env: &Env, plan: &CarePlan, caller: &Address, action: PlanAction)
     }
 }
 
-/// Rejects any condition/goal reference that is not a valid encrypted envelope reference.
+/// Rejects a reference that is not a valid encrypted envelope reference.
+fn validate_ref(reference: &EncryptedEnvelopeRef) -> Result<(), Error> {
+    validate_encrypted_ref(reference).map_err(|_| Error::InvalidEncryptedRef)
+}
+
+/// Rejects any reference in the list that is not a valid encrypted envelope reference.
 fn validate_refs(refs: &Vec<EncryptedEnvelopeRef>) -> Result<(), Error> {
     for r in refs.iter() {
-        validate_encrypted_ref(&r).map_err(|_| Error::InvalidEncryptedRef)?;
+        validate_ref(&r)?;
     }
     Ok(())
 }
@@ -204,13 +215,18 @@ impl CarePlanContract {
         env: Env,
         care_plan_id: u64,
         provider_id: Address,
-        goal_description: String,
-        target_value: Option<String>,
+        goal_description: EncryptedEnvelopeRef,
+        target_value: Option<EncryptedEnvelopeRef>,
         target_date: u64,
         priority: Symbol,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
+
+        validate_ref(&goal_description)?;
+        if let Some(target) = &target_value {
+            validate_ref(target)?;
+        }
 
         let plan = load_care_plan(&env, care_plan_id).ok_or(Error::CarePlanNotFound)?;
         if !can_perform(&env, &plan, &provider_id, PlanAction::ManagePlan) {
@@ -257,12 +273,15 @@ impl CarePlanContract {
         care_plan_id: u64,
         provider_id: Address,
         intervention_type: Symbol,
-        description: String,
-        frequency: String,
+        description: EncryptedEnvelopeRef,
+        frequency: EncryptedEnvelopeRef,
         responsible_party: Symbol,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
+
+        validate_ref(&description)?;
+        validate_ref(&frequency)?;
 
         let plan = load_care_plan(&env, care_plan_id).ok_or(Error::CarePlanNotFound)?;
         if !can_perform(&env, &plan, &provider_id, PlanAction::Contribute) {
@@ -311,14 +330,17 @@ impl CarePlanContract {
         env: Env,
         goal_id: u64,
         patient_id: Address,
-        current_value: String,
-        progress_note: String,
+        current_value: EncryptedEnvelopeRef,
+        progress_note: EncryptedEnvelopeRef,
         recorded_date: u64,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         patient_id.require_auth();
 
-        let goal = load_goal(&env, goal_id).ok_or(Error::GoalNotFound)?;
+        validate_ref(&current_value)?;
+        validate_ref(&progress_note)?;
+
+        let mut goal = load_goal(&env, goal_id).ok_or(Error::GoalNotFound)?;
         let plan = load_care_plan(&env, goal.care_plan_id).ok_or(Error::CarePlanNotFound)?;
         if patient_id != plan.patient_id {
             return Err(Error::Unauthorized);
@@ -390,10 +412,12 @@ impl CarePlanContract {
         goal_id: u64,
         provider_id: Address,
         achievement_date: u64,
-        outcome_notes: String,
+        outcome_notes: EncryptedEnvelopeRef,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
+
+        validate_ref(&outcome_notes)?;
 
         let mut goal = load_goal(&env, goal_id).ok_or(Error::GoalNotFound)?;
         let plan = load_care_plan(&env, goal.care_plan_id).ok_or(Error::CarePlanNotFound)?;
@@ -431,11 +455,13 @@ impl CarePlanContract {
         care_plan_id: u64,
         reporter: Address,
         barrier_type: Symbol,
-        description: String,
+        description: EncryptedEnvelopeRef,
         identified_date: u64,
     ) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
         reporter.require_auth();
+
+        validate_ref(&description)?;
 
         let plan = load_care_plan(&env, care_plan_id).ok_or(Error::CarePlanNotFound)?;
         if !can_perform(&env, &plan, &reporter, PlanAction::Contribute) {
@@ -485,11 +511,13 @@ impl CarePlanContract {
         env: Env,
         barrier_id: u64,
         provider_id: Address,
-        resolution: String,
+        resolution: EncryptedEnvelopeRef,
         resolution_date: u64,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
+
+        validate_ref(&resolution)?;
 
         let mut barrier = load_barrier(&env, barrier_id).ok_or(Error::BarrierNotFound)?;
         let plan = load_care_plan(&env, barrier.care_plan_id).ok_or(Error::CarePlanNotFound)?;
@@ -578,11 +606,13 @@ impl CarePlanContract {
         review_id: u64,
         provider_id: Address,
         review_notes_hash: BytesN<32>,
-        plan_modifications: Vec<String>,
+        plan_modifications: Vec<EncryptedEnvelopeRef>,
         continue_plan: bool,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         provider_id.require_auth();
+
+        validate_refs(&plan_modifications)?;
 
         let mut review = load_review(&env, review_id).ok_or(Error::ReviewNotFound)?;
         let mut plan = load_care_plan(&env, review.care_plan_id).ok_or(Error::CarePlanNotFound)?;
@@ -637,10 +667,12 @@ impl CarePlanContract {
         coordinating_provider: Address,
         team_member: Address,
         role: Symbol,
-        responsibilities: Vec<String>,
+        responsibilities: Vec<EncryptedEnvelopeRef>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         coordinating_provider.require_auth();
+
+        validate_refs(&responsibilities)?;
 
         let plan = load_care_plan(&env, care_plan_id).ok_or(Error::CarePlanNotFound)?;
         if !can_perform(&env, &plan, &coordinating_provider, PlanAction::ManageTeam) {
@@ -820,5 +852,10 @@ impl CarePlanContract {
             last_review_date: plan.last_review_date,
             next_review_date: plan.next_review_date,
         })
+    }
+
+    /// Return the schema version of the persisted care-plan state.
+    pub fn get_schema_version(_env: Env) -> u32 {
+        SCHEMA_VERSION
     }
 }
