@@ -1238,6 +1238,33 @@ fn test_accept_admin_rotation_rejects_wrong_pending_admin() {
     assert_eq!(result, Err(Ok(Error::NotPendingAdmin)));
 }
 
+/// An expired rotation must be cleared when acceptance is attempted. The
+/// cleanup writes (remove PendingAdmin / RotationExpiry) must persist even
+/// though the call returns Ok instead of Err.
+#[test]
+fn test_accept_expired_rotation_clears_pending_admin() {
+    let (env, client, admin) = setup_with_admin();
+    let pending = Address::generate(&env);
+
+    client.propose_admin_rotation(&admin, &pending);
+
+    // Advance time past the rotation expiry window.
+    let now = env.ledger().timestamp();
+    env.ledger()
+        .with_mut(|l| l.timestamp = now + ADMIN_ROTATION_WINDOW + 1);
+
+    // Accepting an expired rotation clears it and returns Ok (cleanup persists).
+    let result = client.try_accept_admin_rotation(&pending);
+    assert!(result.is_ok(), "expired rotation acceptance must return Ok");
+
+    // The pending admin is gone — re-accepting reports no rotation pending.
+    let result2 = client.try_accept_admin_rotation(&pending);
+    assert!(
+        matches!(result2, Err(Ok(Error::NoRotationPending))),
+        "pending admin must be cleared after expired rotation acceptance"
+    );
+}
+
 
 #[test]
 fn running_job_failure_requires_executor_and_retains_admission_charge() {

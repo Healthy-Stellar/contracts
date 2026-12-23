@@ -36,12 +36,11 @@ impl LabOrderStatus {
 /// A single recorded amendment to a completed lab order's results.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LabAmendment {
+pub struct AmendmentRecord {
     pub previous_hash: BytesN<32>,
     pub new_hash: BytesN<32>,
     pub reason: String,
-    pub lab_id: Address,
-    pub amended_at: u64,
+    pub amended_by: Address,
 }
 
 #[contracttype]
@@ -56,7 +55,7 @@ pub struct LabOrder {
     pub quality_control_passed: bool,
     pub created_at: u64,
     pub updated_at: u64,
-    pub amendments: Vec<LabAmendment>,
+    pub amendments: Vec<AmendmentRecord>,
 }
 
 #[contracttype]
@@ -66,4 +65,34 @@ pub struct LabEvent {
     pub event_type: Symbol,
     pub actor: Address,
     pub timestamp: u64,
+}
+
+/// Input payload for creating a new lab order.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderRequest {
+    pub patient: Address,
+    pub ordering_provider: Address,
+    pub test_panel: Symbol,
+}
+
+/// Input payload for submitting lab results.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TestResult {
+    pub order_id: u64,
+    pub lab_id: Address,
+    pub results_hash: BytesN<32>,
+    pub qc_passed: bool,
+}
+
+/// Storage keys for the lab-management contract.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DataKey {
+    LabOrder(u64),
+    LabCounter,
+    ProviderRegistry,
+    Admin,
+    Amendments(u64),
 }
