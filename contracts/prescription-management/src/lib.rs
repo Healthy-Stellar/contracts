@@ -48,6 +48,8 @@ pub struct AllergyInteraction {
 pub trait AllergyManagementInterface {
     /// Matches `allergy-management`'s real interface: the caller must pass its
     /// own address as `requester` and authorize as that address (#952).
+    /// The 4-argument signature (patient, requester, drug name) is the one
+    /// `allergy-management` exposes and the one `do_issue_prescription` calls.
     fn check_drug_allergy_interaction(
         env: Env,
         patient_id: Address,
@@ -279,6 +281,9 @@ pub enum Error {
     AllergyCheckUnavailable = 32,
     /// Refill requested before the minimum interval since the last dispense has elapsed
     RefillTooSoon = 33,
+    /// Required contract configuration (e.g. the provider-registry address) has
+    /// not been set up yet; operations that depend on it fail closed (#954)
+    NotInitialized = 34,
 }
 
 #[contracttype]
@@ -289,6 +294,19 @@ pub struct Medication {
     pub brand_names: Vec<String>,
     pub drug_class: Symbol,
     pub interaction_profile_hash: BytesN<32>,
+}
+
+/// A patient allergy or condition entry (#1245). Only the SHA-256 of the
+/// canonical code is persisted; the plaintext never touches contract state.
+/// Entries are attributed to `recorded_by` and cannot be silently removed by
+/// anyone other than the party that recorded them.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClinicalEntry {
+    pub code_hash: BytesN<32>,
+    pub recorded_by: Address,
+    pub recorded_at: u64,
+    pub disputed: bool,
 }
 
 #[contracttype]
@@ -361,8 +379,14 @@ pub enum DataKey {
     InteractionById(u64),
     InteractionPair(String, String),
     InteractionCatalog,
+    /// patient -> Vec<ClinicalEntry> of hashed allergen codes (#1245).
     PatientAllergies(Address),
+    /// patient -> Vec<ClinicalEntry> of hashed condition codes (#1245).
     PatientConditions(Address),
+    /// (patient, grantee) -> true while the patient grants `grantee` PHI read access (#1245).
+    PhiConsent(Address, Address),
+    /// patient -> Vec<Address> index of PHI grantees, maintained by `shared::access_grant`.
+    PhiConsentIndex(Address),
     MedicationContraindications(String),
     InteractionOverride(u64, Address),
     RegistryAdmin,
@@ -388,6 +412,9 @@ pub enum DataKey {
     /// `count_and_prune_active_prescriptions`), so it stays close to the
     /// patient's actual active count rather than growing unboundedly.
     PatientPrescriptions(Address),
+    /// Contract allow-listed to read a patient's active medication names
+    /// (set by admin via `set_active_medication_reader`).
+    ActiveMedicationReader,
     /// Per-caller nonce for replay attack protection: (caller) -> u64
     CallerNonce(Address),
     /// Prescription template storage: (template_id) -> StoredTemplate
@@ -639,9 +666,7 @@ impl PrescriptionContract {
     /// `provider_registry` at a contract whose `is_provider` always returns `true`.
     pub fn __constructor(env: Env, admin: Address, provider_registry: Address) {
         env.storage().persistent().set(&DataKey::Admin, &admin);
-        env.storage()
-            .persistent()
-            .set(&DataKey::ProviderRegistry, &provider_registry);
+        set_provider_registry_addr(&env, &provider_registry);
         env.storage()
             .persistent()
             .set(&DataKey::RegistryAdmin, &admin);
@@ -661,9 +686,7 @@ impl PrescriptionContract {
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         require_admin(&env, &admin)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::ProviderRegistry, &provider_registry);
+        set_provider_registry_addr(&env, &provider_registry);
         Ok(())
     }
 
@@ -851,11 +874,7 @@ impl PrescriptionContract {
             return Err(Error::AllergyBypassRequiresAdmin);
         }
 
-        if let Some(registry_addr) = env
-            .storage()
-            .persistent()
-            .get::<_, Address>(&DataKey::ProviderRegistry)
-        {
+        if let Some(registry_addr) = get_provider_registry_addr(&env) {
             let client = ProviderRegistryClient::new(&env, &registry_addr);
             if !client.is_provider(&provider) {
                 return Err(Error::ProviderNotRegistered);
@@ -1452,19 +1471,19 @@ impl PrescriptionContract {
             .get(&DataKey::Medication(medication.clone()))
             .ok_or(Error::NotFound)?;
 
-        let allergies: Vec<String> = env
+        let allergies: Vec<ClinicalEntry> = env
             .storage()
             .persistent()
             .get(&DataKey::PatientAllergies(patient_id))
             .unwrap_or(Vec::new(&env));
 
+        let med_hashes = medication_identity_hashes(&env, &med);
         let mut warnings = Vec::new(&env);
-        for allergy in allergies {
-            let is_brand_match = contains_string(&med.brand_names, &allergy);
-            if med.generic_name == allergy || med.ndc_code == allergy || is_brand_match {
+        for allergy in allergies.iter() {
+            if contains_hash(&med_hashes, &allergy.code_hash) {
                 warnings.push_back(InteractionWarning {
                     drug1: med.ndc_code.clone(),
-                    drug2: allergy,
+                    drug2: medication.clone(),
                     severity: Symbol::new(&env, "contraindicated"),
                     interaction_type: Symbol::new(&env, "allergy"),
                     clinical_effects: String::from_str(
@@ -1505,16 +1524,21 @@ impl PrescriptionContract {
             return Err(Error::NotFound);
         }
 
-        let mut all_conditions = conditions;
-        let patient_conditions: Vec<String> = env
+        // Compare by hash: the caller's conditions and the patient's recorded
+        // conditions are both reduced to code hashes before matching.
+        let mut all_hashes = Vec::new(&env);
+        for condition in conditions.iter() {
+            all_hashes.push_back(hash_code(&env, &condition));
+        }
+        let patient_conditions: Vec<ClinicalEntry> = env
             .storage()
             .persistent()
             .get(&DataKey::PatientConditions(patient_id))
             .unwrap_or(Vec::new(&env));
 
-        for condition in patient_conditions {
-            if !contains_string(&all_conditions, &condition) {
-                all_conditions.push_back(condition);
+        for condition in patient_conditions.iter() {
+            if !contains_hash(&all_hashes, &condition.code_hash) {
+                all_hashes.push_back(condition.code_hash);
             }
         }
 
@@ -1525,13 +1549,64 @@ impl PrescriptionContract {
             .unwrap_or(Vec::new(&env));
 
         let mut matched = Vec::new(&env);
-        for contraindication in contraindications {
-            if contains_string(&all_conditions, &contraindication) {
+        for contraindication in contraindications.iter() {
+            if contains_hash(&all_hashes, &hash_code(&env, &contraindication)) {
                 matched.push_back(contraindication);
             }
         }
 
         Ok(matched)
+    }
+
+    /// Allow-list a single caller contract to read patient active medications
+    /// (admin only). Replaces any previously configured reader.
+    pub fn set_active_medication_reader(
+        env: Env,
+        admin: Address,
+        reader: Address,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        require_admin(&env, &admin)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::ActiveMedicationReader, &reader);
+        Ok(())
+    }
+
+    /// PHI read: medication names of `patient`'s currently active prescriptions.
+    /// `caller` must authenticate and must be the allow-listed reader contract
+    /// (see `set_active_medication_reader`). Fails closed if no reader is configured.
+    pub fn get_patient_active_prescriptions(
+        env: Env,
+        caller: Address,
+        patient: Address,
+    ) -> Result<Vec<String>, Error> {
+        caller.require_auth();
+        let reader: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ActiveMedicationReader)
+            .ok_or(Error::Unauthorized)?;
+        if caller != reader {
+            return Err(Error::Unauthorized);
+        }
+
+        let ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PatientPrescriptions(patient))
+            .unwrap_or(Vec::new(&env));
+        let now = env.ledger().timestamp();
+
+        let mut names: Vec<String> = Vec::new(&env);
+        for id in ids.iter() {
+            if let Some(prescription) = get_prescription(&env, id) {
+                if is_prescription_active(&prescription, now) {
+                    names.push_back(prescription.medication_name);
+                }
+            }
+        }
+        Ok(names)
     }
 
     pub fn override_interaction_warning(
@@ -1574,29 +1649,153 @@ impl PrescriptionContract {
         Ok(())
     }
 
-    pub fn set_patient_allergies(
+    /// #1245: record a documented allergy. Only the code hash is stored. The
+    /// registered provider is attributed as the recorder. Duplicates are rejected.
+    pub fn record_patient_allergy(
+        env: Env,
+        provider_id: Address,
+        patient_id: Address,
+        code_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        provider_id.require_auth();
+        require_registered_provider(&env, &provider_id)?;
+        append_clinical_entry(
+            &env,
+            DataKey::PatientAllergies(patient_id.clone()),
+            &patient_id,
+            &provider_id,
+            code_hash,
+            "allergy_recorded",
+        )
+    }
+
+    /// #1245: remove an allergy. Only the party that recorded the entry may
+    /// remove it, so a patient cannot silently delete a clinician's entry.
+    /// Emits `allergy_removed` naming the actor.
+    pub fn remove_patient_allergy(
+        env: Env,
+        actor: Address,
+        patient_id: Address,
+        code_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        actor.require_auth();
+        remove_clinical_entry(
+            &env,
+            DataKey::PatientAllergies(patient_id.clone()),
+            &patient_id,
+            &actor,
+            code_hash,
+            "allergy_removed",
+        )
+    }
+
+    /// #1245: the patient disputes an entry without removing it. Emits `allergy_disputed`.
+    pub fn dispute_patient_allergy(
         env: Env,
         patient_id: Address,
-        allergies: Vec<String>,
+        code_hash: BytesN<32>,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         patient_id.require_auth();
-        env.storage()
-            .persistent()
-            .set(&DataKey::PatientAllergies(patient_id), &allergies);
+        dispute_clinical_entry(
+            &env,
+            DataKey::PatientAllergies(patient_id.clone()),
+            &patient_id,
+            code_hash,
+            "allergy_disputed",
+        )
+    }
+
+    /// #1245: record a documented condition. Same rules as `record_patient_allergy`.
+    pub fn record_patient_condition(
+        env: Env,
+        provider_id: Address,
+        patient_id: Address,
+        code_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        provider_id.require_auth();
+        require_registered_provider(&env, &provider_id)?;
+        append_clinical_entry(
+            &env,
+            DataKey::PatientConditions(patient_id.clone()),
+            &patient_id,
+            &provider_id,
+            code_hash,
+            "condition_recorded",
+        )
+    }
+
+    /// #1245: remove a condition. Only the recording party may remove it. Emits `condition_removed`.
+    pub fn remove_patient_condition(
+        env: Env,
+        actor: Address,
+        patient_id: Address,
+        code_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        actor.require_auth();
+        remove_clinical_entry(
+            &env,
+            DataKey::PatientConditions(patient_id.clone()),
+            &patient_id,
+            &actor,
+            code_hash,
+            "condition_removed",
+        )
+    }
+
+    /// #1245: the patient disputes a condition without removing it. Emits `condition_disputed`.
+    pub fn dispute_patient_condition(
+        env: Env,
+        patient_id: Address,
+        code_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        patient_id.require_auth();
+        dispute_clinical_entry(
+            &env,
+            DataKey::PatientConditions(patient_id.clone()),
+            &patient_id,
+            code_hash,
+            "condition_disputed",
+        )
+    }
+
+    /// #1245: patient grants `grantee` PHI read access (allergies/conditions).
+    /// A registered provider still needs this grant to pass `require_phi_access`.
+    pub fn grant_phi_access(env: Env, patient_id: Address, grantee: Address) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        patient_id.require_auth();
+        shared::access_grant::grant_access(
+            &env,
+            &DataKey::PhiConsent(patient_id.clone(), grantee.clone()),
+            &DataKey::PhiConsentIndex(patient_id.clone()),
+            &grantee,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "phi_access_granted"),),
+            (patient_id, grantee),
+        );
         Ok(())
     }
 
-    pub fn set_patient_conditions(
-        env: Env,
-        patient_id: Address,
-        conditions: Vec<String>,
-    ) -> Result<(), Error> {
+    /// #1245: patient revokes a previously granted PHI read access.
+    pub fn revoke_phi_access(env: Env, patient_id: Address, grantee: Address) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
         patient_id.require_auth();
-        env.storage()
-            .persistent()
-            .set(&DataKey::PatientConditions(patient_id), &conditions);
+        shared::access_grant::revoke_access(
+            &env,
+            &DataKey::PhiConsent(patient_id.clone(), grantee.clone()),
+            &DataKey::PhiConsentIndex(patient_id.clone()),
+            &grantee,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "phi_access_revoked"),),
+            (patient_id, grantee),
+        );
         Ok(())
     }
 
@@ -2086,7 +2285,8 @@ fn do_issue_prescription(
         let allergy_client = AllergyManagementClient::new(env, &allergy_addr);
         // The prescription contract authorizes as itself: `allergy-management`
         // requires `requester.require_auth()` and the address must hold a read
-        // grant for the patient (#952).
+        // grant for the patient (#952). The call site passes all four
+        // arguments (patient, requester, drug name) to match the trait above.
         let requester = env.current_contract_address();
         let interactions = match allergy_client.try_check_drug_allergy_interaction(
             &patient_id,
@@ -2118,6 +2318,35 @@ fn do_issue_prescription(
                 return Err(Error::AllergyInteractionDetected);
             }
         }
+    }
+
+    // ── #1245: enforce the patient's recorded allergies (fail-closed) ─────────
+    // Recorded allergies block issuance regardless of strict mode. Only the
+    // admin-co-signed bypass (#953) can waive one, and it is audited the same way.
+    let recorded_allergies: Vec<ClinicalEntry> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::PatientAllergies(patient_id.clone()))
+        .unwrap_or(Vec::new(env));
+    let prescribed = prescribed_medication_hashes(env, &req.medication_name);
+    let has_recorded_allergy = recorded_allergies
+        .iter()
+        .any(|entry| contains_hash(&prescribed, &entry.code_hash));
+    if has_recorded_allergy {
+        if !req.bypass_allergy_check {
+            return Err(Error::AllergyInteractionDetected);
+        }
+        let justification_hash = req.bypass_reason_hash.clone().unwrap();
+        env.events().publish(
+            (Symbol::new(env, "AllergyBypassApproved"),),
+            (
+                provider_id.clone(),
+                patient_id.clone(),
+                req.medication_name.clone(),
+                justification_hash,
+                now,
+            ),
+        );
     }
 
     // ── Assign prescription ID and store ─────────────────────────────────────
@@ -2167,31 +2396,26 @@ fn do_issue_prescription(
 }
 
 /// Authorization gate for PHI reads that expose patient allergy/condition data
-/// (`check_allergy_interaction`, `get_contraindications` — see #737). This
-/// contract has no separate consent-grant/access-control mechanism (unlike the
-/// sibling `allergy-tracking` contract's `AccessControl` map), so a caller is
-/// authorized only if they *are* the patient, or if they are registered in the
-/// configured provider-registry — the only gating primitive this contract has,
-/// mirroring the check `do_issue_prescription` already performs for
-/// `issue_prescription`.
+/// (`check_allergy_interaction`, `get_contraindications` — see #737, #1245).
+/// A caller is authorized if they *are* the patient, or if they are a provider
+/// registered in the provider-registry AND hold a patient-granted consent
+/// (`grant_phi_access`). Provider registration alone is not enough (#1245).
 ///
-/// Unlike `require_registered_provider` (which rejects requests outright when
-/// no registry is configured), this gate allows the patient themself to read
-/// their own PHI even without a registry. That's intentional — this gate
-/// exists specifically to close a PHI leak, so an unconfigured registry must
-/// not silently reopen it.
+/// The patient reading their own PHI needs no registry, so an unconfigured
+/// registry never reopens the leak for anyone else.
 fn require_phi_access(env: &Env, requester: &Address, patient_id: &Address) -> Result<(), Error> {
     if requester == patient_id {
         return Ok(());
     }
 
-    if let Some(registry_addr) = env
-        .storage()
-        .persistent()
-        .get::<_, Address>(&DataKey::ProviderRegistry)
-    {
+    if let Some(registry_addr) = get_provider_registry_addr(env) {
         let client = ProviderRegistryClient::new(env, &registry_addr);
-        if client.is_provider(requester) {
+        if client.is_provider(requester)
+            && shared::access_grant::has_access(
+                env,
+                &DataKey::PhiConsent(patient_id.clone(), requester.clone()),
+            )
+        {
             return Ok(());
         }
     }
@@ -2199,16 +2423,157 @@ fn require_phi_access(env: &Env, requester: &Address, patient_id: &Address) -> R
     Err(Error::Unauthorized)
 }
 
-/// Fail-closed provider-registry check: the provider-registry must be
-/// configured *and* must recognize `provider` as a registered provider.
-/// An unconfigured registry is an error (`NotInitialized`) rather than a free
-/// pass, so nobody can prescribe before the registry is set up (#954).
-fn require_registered_provider(env: &Env, provider: &Address) -> Result<(), Error> {
-    let registry_addr: Address = env
+/// SHA-256 of a canonical allergen/condition code, as persisted in `ClinicalEntry`.
+fn hash_code(env: &Env, code: &String) -> BytesN<32> {
+    env.crypto().sha256(&code.to_bytes()).into()
+}
+
+/// Code hashes that identify a medication for allergy matching: its generic
+/// name, NDC and brand names (the same fields the plaintext check compared).
+fn medication_identity_hashes(env: &Env, med: &Medication) -> Vec<BytesN<32>> {
+    let mut hashes = Vec::new(env);
+    hashes.push_back(hash_code(env, &med.generic_name));
+    hashes.push_back(hash_code(env, &med.ndc_code));
+    for brand in med.brand_names.iter() {
+        hashes.push_back(hash_code(env, &brand));
+    }
+    hashes
+}
+
+/// Like `medication_identity_hashes`, but also matches the requested
+/// medication name itself, and falls back to that name alone when the
+/// medication is not in the local catalog.
+fn prescribed_medication_hashes(env: &Env, medication_name: &String) -> Vec<BytesN<32>> {
+    let mut hashes = Vec::new(env);
+    hashes.push_back(hash_code(env, medication_name));
+    if let Some(med) = env
         .storage()
         .persistent()
-        .get(&DataKey::ProviderRegistry)
-        .ok_or(Error::NotInitialized)?;
+        .get::<_, Medication>(&DataKey::Medication(medication_name.clone()))
+    {
+        for hash in medication_identity_hashes(env, &med).iter() {
+            hashes.push_back(hash);
+        }
+    }
+    hashes
+}
+
+/// Append a clinician- or patient-recorded entry. Duplicates are rejected.
+fn append_clinical_entry(
+    env: &Env,
+    key: DataKey,
+    patient_id: &Address,
+    recorder: &Address,
+    code_hash: BytesN<32>,
+    event: &str,
+) -> Result<(), Error> {
+    let mut entries: Vec<ClinicalEntry> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(Vec::new(env));
+    if entries.iter().any(|e| e.code_hash == code_hash) {
+        return Err(Error::AlreadyExists);
+    }
+
+    entries.push_back(ClinicalEntry {
+        code_hash: code_hash.clone(),
+        recorded_by: recorder.clone(),
+        recorded_at: env.ledger().timestamp(),
+        disputed: false,
+    });
+    env.storage().persistent().set(&key, &entries);
+
+    env.events().publish(
+        (Symbol::new(env, event),),
+        (patient_id.clone(), recorder.clone(), code_hash),
+    );
+    Ok(())
+}
+
+/// Remove an entry. Only the party that recorded it may do so; anyone else
+/// gets `Unauthorized`, which prevents silent patient-side wiping of
+/// clinician-documented entries. Emits an event naming the actor.
+fn remove_clinical_entry(
+    env: &Env,
+    key: DataKey,
+    patient_id: &Address,
+    actor: &Address,
+    code_hash: BytesN<32>,
+    event: &str,
+) -> Result<(), Error> {
+    let entries: Vec<ClinicalEntry> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .ok_or(Error::NotFound)?;
+
+    let mut kept = Vec::new(env);
+    let mut found = false;
+    for entry in entries.iter() {
+        if entry.code_hash == code_hash {
+            if entry.recorded_by != *actor {
+                return Err(Error::Unauthorized);
+            }
+            found = true;
+        } else {
+            kept.push_back(entry);
+        }
+    }
+    if !found {
+        return Err(Error::NotFound);
+    }
+
+    env.storage().persistent().set(&key, &kept);
+    env.events().publish(
+        (Symbol::new(env, event),),
+        (patient_id.clone(), actor.clone(), code_hash),
+    );
+    Ok(())
+}
+
+/// Mark an entry as disputed by the patient. The entry stays in place and
+/// still counts for safety checks.
+fn dispute_clinical_entry(
+    env: &Env,
+    key: DataKey,
+    patient_id: &Address,
+    code_hash: BytesN<32>,
+    event: &str,
+) -> Result<(), Error> {
+    let entries: Vec<ClinicalEntry> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .ok_or(Error::NotFound)?;
+
+    let mut updated = Vec::new(env);
+    let mut found = false;
+    for mut entry in entries.iter() {
+        if entry.code_hash == code_hash {
+            entry.disputed = true;
+            found = true;
+        }
+        updated.push_back(entry);
+    }
+    if !found {
+        return Err(Error::NotFound);
+    }
+
+    env.storage().persistent().set(&key, &updated);
+    env.events().publish(
+        (Symbol::new(env, event),),
+        (patient_id.clone(), code_hash),
+    );
+    Ok(())
+}
+
+/// Fail-closed provider-registry check: the provider-registry must be
+/// configured *and* must recognize `provider` as a registered provider.
+/// An unconfigured registry is an error (`Error::NotInitialized`) rather than
+/// a free pass, so nobody can prescribe before the registry is set up (#954).
+fn require_registered_provider(env: &Env, provider: &Address) -> Result<(), Error> {
+    let registry_addr: Address = get_provider_registry_addr(env).ok_or(Error::NotInitialized)?;
     let client = ProviderRegistryClient::new(env, &registry_addr);
     if !client.is_provider(provider) {
         return Err(Error::ProviderNotRegistered);
@@ -2424,7 +2789,7 @@ fn is_blank(s: &String) -> bool {
             .all(|b| b == b' ' || b == b'\t' || b == b'\n' || b == b'\r')
 }
 
-fn contains_string(values: &Vec<String>, needle: &String) -> bool {
+fn contains_hash(values: &Vec<BytesN<32>>, needle: &BytesN<32>) -> bool {
     for value in values.iter() {
         if value == *needle {
             return true;

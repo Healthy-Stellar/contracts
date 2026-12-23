@@ -56,7 +56,7 @@ fn register_guideline(
 ) -> (String, BytesN<32>, Symbol) {
     let guideline_id = String::from_str(env, "G123");
     let criteria_hash = BytesN::from_array(env, &[0u8; 32]);
-    let evidence_level = Symbol::new(env, "Level_A");
+    let evidence_level = Symbol::new(env, "A");
     client.register_clinical_guideline(
         admin,
         &guideline_id,
@@ -166,14 +166,6 @@ fn test_create_reminder_rejects_when_registry_not_configured() {
 // ── #852: get_reminder requires authentication and access control ────────────
 
 #[test]
-fn test_register_guideline_emits_event() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    env.mock_all_auths();
-    let contract_id = env.register(ClinicalGuidelineContract, (&admin,));
-    let client = ClinicalGuidelineContractClient::new(&env, &contract_id);
-
-#[test]
 fn test_get_reminder_rejects_unrelated_caller() {
     let (env, client, _admin, provider) = setup();
     let patient = Address::generate(&env);
@@ -186,14 +178,6 @@ fn test_get_reminder_rejects_unrelated_caller() {
         Ok(Error::NotAuthorized)
     );
 }
-
-#[test]
-fn test_update_guideline_emits_event() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    env.mock_all_auths();
-    let contract_id = env.register(ClinicalGuidelineContract, (&admin,));
-    let client = ClinicalGuidelineContractClient::new(&env, &contract_id);
 
 #[test]
 fn test_register_guideline_emits_event() {

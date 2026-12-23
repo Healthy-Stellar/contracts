@@ -187,7 +187,9 @@ impl CarePlanContract {
         };
 
         save_care_plan(&env, &plan);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CarePlan(care_plan_id));
         add_patient_plan(&env, &patient_id, care_plan_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PatientPlans(patient_id.clone()));
 
         env.events().publish(
             (Symbol::new(&env, "care_plan_created"),),
@@ -239,7 +241,9 @@ impl CarePlanContract {
         };
 
         save_goal(&env, &goal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Goal(goal_id));
         add_plan_goal(&env, care_plan_id, goal_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PlanGoals(care_plan_id));
 
         env.events()
             .publish((Symbol::new(&env, "goal_added"),), (care_plan_id, goal_id));
@@ -290,7 +294,9 @@ impl CarePlanContract {
         };
 
         save_intervention(&env, &intervention);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Intervention(intervention_id));
         add_plan_intervention(&env, care_plan_id, intervention_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PlanInterventions(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "intervention_added"),),
@@ -409,6 +415,7 @@ impl CarePlanContract {
         goal.outcome_notes = Some(outcome_notes);
 
         save_goal(&env, &goal);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Goal(goal_id));
 
         env.events().publish(
             (Symbol::new(&env, "goal_achieved"),),
@@ -459,7 +466,9 @@ impl CarePlanContract {
         };
 
         save_barrier(&env, &barrier);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Barrier(barrier_id));
         add_plan_barrier(&env, care_plan_id, barrier_id);
+        ttl_config::extend_critical_ttl(&env, &DataKey::PlanBarriers(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "barrier_added"),),
@@ -500,6 +509,7 @@ impl CarePlanContract {
         barrier.resolved_by = Some(provider_id.clone());
 
         save_barrier(&env, &barrier);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Barrier(barrier_id));
 
         env.events().publish(
             (Symbol::new(&env, "barrier_resolved"),),
@@ -550,7 +560,9 @@ impl CarePlanContract {
         };
 
         save_review(&env, &review);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Review(review_id));
         add_plan_review(&env, care_plan_id, review_id);
+        ttl_config::extend_operational_ttl(&env, &DataKey::PlanReviews(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "review_scheduled"),),
@@ -601,7 +613,9 @@ impl CarePlanContract {
         }
 
         save_care_plan(&env, &plan);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CarePlan(review.care_plan_id));
         save_review(&env, &review);
+        ttl_config::extend_operational_ttl(&env, &DataKey::Review(review_id));
 
         env.events().publish(
             (Symbol::new(&env, "review_conducted"),),
@@ -666,6 +680,7 @@ impl CarePlanContract {
 
         team.push_back(member);
         save_care_team(&env, care_plan_id, &team);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CareTeam(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "team_member_assigned"),),
@@ -703,6 +718,7 @@ impl CarePlanContract {
         let index = index.ok_or(Error::TeamMemberNotFound)?;
         team.remove(index);
         save_care_team(&env, care_plan_id, &team);
+        ttl_config::extend_critical_ttl(&env, &DataKey::CareTeam(care_plan_id));
 
         env.events().publish(
             (Symbol::new(&env, "team_member_removed"),),
@@ -725,12 +741,14 @@ impl CarePlanContract {
             .persistent()
             .get(&DataKey::PatientPlans(patient_id.clone()))
             .unwrap_or(Vec::new(&env));
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PatientPlans(patient_id.clone()));
 
         for plan_id in plan_ids.iter() {
             if let Some(mut plan) = load_care_plan(&env, plan_id) {
                 if matches!(plan.status, CarePlanStatus::Active) {
                     plan.status = CarePlanStatus::Discontinued;
                     save_care_plan(&env, &plan);
+                    ttl_config::extend_critical_ttl(&env, &DataKey::CarePlan(plan_id));
                 }
             }
         }
@@ -757,15 +775,18 @@ impl CarePlanContract {
         requester.require_auth();
 
         let plan = load_care_plan(&env, care_plan_id).ok_or(Error::CarePlanNotFound)?;
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::CarePlan(care_plan_id));
         if requester != plan.patient_id && !is_bound_to_plan(&env, &plan, &requester) {
             return Err(Error::Unauthorized);
         }
 
         // Collect active goals
         let goal_ids = load_plan_goals(&env, care_plan_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PlanGoals(care_plan_id));
         let mut active_goals: Vec<CareGoal> = Vec::new(&env);
         for id in goal_ids.iter() {
             if let Some(g) = load_goal(&env, id) {
+                ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Goal(id));
                 if !matches!(g.status, GoalStatus::Achieved | GoalStatus::Discontinued) {
                     active_goals.push_back(g);
                 }
@@ -774,15 +795,19 @@ impl CarePlanContract {
 
         // Collect interventions
         let intervention_ids = load_plan_interventions(&env, care_plan_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PlanInterventions(care_plan_id));
         let mut interventions: Vec<Intervention> = Vec::new(&env);
         for id in intervention_ids.iter() {
             if let Some(i) = load_intervention(&env, id) {
+                ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::Intervention(id));
                 interventions.push_back(i);
             }
         }
 
         let care_team = load_care_team(&env, care_plan_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::CareTeam(care_plan_id));
         let barriers = load_plan_barriers(&env, care_plan_id);
+        ttl_config::extend_critical_ttl_if_exists(&env, &DataKey::PlanBarriers(care_plan_id));
 
         Ok(CarePlanSummary {
             care_plan_id,
