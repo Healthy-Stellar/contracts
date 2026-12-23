@@ -7,9 +7,10 @@
 //!
 //! ## HIPAA Compliance
 //!
-//! **Access Control Safeguards:** Admin-only facility registration and updates. Nonzero address
-//! validation prevents invalid entries. Department count limits prevent abuse (max 50 departments).
-//! Update authorization restricted to hospital admin or network admin.
+//! **Access Control Safeguards:** Admin-only facility registration and updates. The contract
+//! refuses its own address as admin. Configuration list sizes are capped (e.g. `MAX_DEPARTMENTS`).
+//! Update authorization restricted to hospital admin or network admin. Credential renewal
+//! requires the admin, the hospital and the issuer; only the admin can lift a revocation.
 //!
 //! **Audit Controls:** Facility registration events logged with hospital address and name. Department
 //! addition/removal events tracked. Facility metadata update events recorded. Admin operations
@@ -20,14 +21,13 @@
 //! implemented) preserves historical data without deletion. Contact information persisted for
 //! continuity.
 //!
-//! **Encryption/Integrity:** Hospital addresses validated via nonzero checks. Department counts
-//! validated against MAX_DEPARTMENTS limit. Facility metadata stored encrypted in persistent state.
-//! Facility address immutable once registered.
+//! **Encryption/Integrity:** Department counts validated against MAX_DEPARTMENTS limit. Credential
+//! lifetime capped at `MAX_CREDENTIAL_LIFETIME`. Facility metadata stored encrypted in persistent
+//! state. Facility address immutable once registered.
 
-use shared::privacy::validate_nonzero_address;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address,
-    BytesN, Env, String, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short,
+    xdr::ToXdr, Address, BytesN, Env, String, Vec,
 };
 
 /// Maximum number of departments a hospital configuration may contain.
@@ -56,10 +56,21 @@ pub enum ContractError {
     CredentialRevoked = 5,
     /// An empty vector was passed for a field that previously had values
     EmptyFieldUpdate = 6,
+    /// Reserved: never returned. Soroban has no zero address, so the former
+    /// nonzero-address check was a no-op and has been removed. The code is kept
+    /// so it is not reused for a different error.
     InvalidAddress = 7,
     ConfigLimitExceeded = 8,
     NotAuthorized = 9,
+    /// `expires_at` is not in the future or exceeds `MAX_CREDENTIAL_LIFETIME`.
+    InvalidCredentialExpiry = 10,
+    /// The contract's own address cannot be the admin.
+    InvalidAdmin = 11,
 }
+
+/// Maximum lifetime of a hospital credential, measured from the time it is
+/// registered or renewed (two years, matching `insurer-registry`).
+pub const MAX_CREDENTIAL_LIFETIME: u64 = 2 * 365 * 24 * 60 * 60;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -229,6 +240,35 @@ impl HospitalRegistry {
         Ok(())
     }
 
+    /// Reject credentials that are already expired or that outlive
+    /// `MAX_CREDENTIAL_LIFETIME`.
+    fn validate_credential_expiry(env: &Env, expires_at: u64) -> Result<(), ContractError> {
+        let now = env.ledger().timestamp();
+        if expires_at <= now {
+            return Err(ContractError::CredentialExpired);
+        }
+        if expires_at - now > MAX_CREDENTIAL_LIFETIME {
+            return Err(ContractError::InvalidCredentialExpiry);
+        }
+        Ok(())
+    }
+
+    /// Load the stored admin, check that it matches `admin`, and require its auth.
+    fn require_named_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
+        let admin_key = DataKey::Admin;
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&admin_key)
+            .ok_or(ContractError::NotAuthorized)?;
+        ttl_config::extend_critical_ttl_if_exists(env, &admin_key);
+        if admin != &stored_admin {
+            return Err(ContractError::NotAuthorized);
+        }
+        admin.require_auth();
+        Ok(())
+    }
+
     /// Authorization check for config-mutation entry points.
     ///
     /// Authorized if:
@@ -260,7 +300,9 @@ impl HospitalRegistry {
             ttl_config::extend_critical_ttl_if_exists(env, &admin_key);
             if caller == &admin {
                 // Admin override: the hospital must still be registered (but
-                // credential expiry is allowed so the admin can fix things).
+                // credential expiry is allowed so the admin can fix things;
+                // the credential itself is restored with
+                // `renew_hospital_credential`).
                 Self::load_hospital(env, hospital_address)?;
                 return Ok(());
             }
@@ -272,9 +314,13 @@ impl HospitalRegistry {
     ///
     /// Runs atomically as part of contract creation and cannot be called again,
     /// so an attacker cannot front-run deployment and elect themselves admin.
+    ///
+    /// Panics if `admin` is the contract's own address.
     pub fn __constructor(env: Env, admin: Address) {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).expect("admin address must not be zero");
+        if admin == env.current_contract_address() {
+            panic_with_error!(&env, ContractError::InvalidAdmin);
+        }
         let admin_key = DataKey::Admin;
         env.storage().persistent().set(&admin_key, &admin);
         ttl_config::extend_critical_ttl(&env, &admin_key);
@@ -327,7 +373,6 @@ impl HospitalRegistry {
     /// Set the admin address. Only callable by the current admin.
     pub fn set_admin(env: Env, caller: Address, admin: Address) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).map_err(|_| ContractError::InvalidAddress)?;
         caller.require_auth();
 
         // Only the admin configured at deploy time can change the admin.
@@ -339,6 +384,9 @@ impl HospitalRegistry {
             .ok_or(ContractError::NotAuthorized)?;
         if caller != current_admin {
             return Err(ContractError::NotAuthorized);
+        }
+        if admin == env.current_contract_address() {
+            return Err(ContractError::InvalidAdmin);
         }
 
         env.storage().persistent().set(&admin_key, &admin);
@@ -359,8 +407,6 @@ impl HospitalRegistry {
         revocation_reference: BytesN<32>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&issuer).map_err(|_| ContractError::InvalidAddress)?;
 
         // Admin-only registration: the currently configured admin must authorize
         // every hospital credential assignment before the wallet becomes active.
@@ -372,9 +418,7 @@ impl HospitalRegistry {
         if env.storage().persistent().has(&key) {
             return Err(ContractError::HospitalAlreadyRegistered);
         }
-        if expires_at <= env.ledger().timestamp() {
-            return Err(ContractError::CredentialExpired);
-        }
+        Self::validate_credential_expiry(&env, expires_at)?;
 
         let hospital = HospitalData {
             name,
@@ -407,7 +451,6 @@ impl HospitalRegistry {
 
     pub fn update_hospital(env: Env, wallet: Address, metadata: String) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
         wallet.require_auth();
 
         let mut hospital = Self::assert_active_hospital(&env, &wallet)?;
@@ -431,21 +474,7 @@ impl HospitalRegistry {
         wallet: Address,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&admin).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-
-        let admin_key = DataKey::Admin;
-        let stored_admin: Address = env
-            .storage()
-            .persistent()
-            .get(&admin_key)
-            .ok_or(ContractError::NotAuthorized)?;
-        ttl_config::extend_critical_ttl_if_exists(&env, &admin_key);
-        if admin != stored_admin {
-            return Err(ContractError::NotAuthorized);
-        }
-
-        admin.require_auth();
+        Self::require_named_admin(&env, &admin)?;
 
         let mut hospital = Self::load_hospital(&env, &wallet)?;
         hospital.credential.revoked_at = Some(env.ledger().timestamp());
@@ -460,8 +489,75 @@ impl HospitalRegistry {
         Ok(())
     }
 
+    /// Replace a hospital's credential anchor with a new one, e.g. after the
+    /// previous credential expired.
+    ///
+    /// Requires the same authorizations as registration: the admin, the
+    /// hospital wallet and the credential issuer. A revoked credential cannot
+    /// be renewed; the admin must call `reinstate_hospital` first. The
+    /// hospital's name, location, metadata and configuration are preserved.
+    pub fn renew_hospital_credential(
+        env: Env,
+        wallet: Address,
+        issuer: Address,
+        credential_hash: BytesN<32>,
+        attestation_hash: BytesN<32>,
+        expires_at: u64,
+        revocation_reference: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        ttl_config::extend_instance_ttl(&env);
+
+        let _admin = Self::require_admin_auth(&env)?;
+        wallet.require_auth();
+        issuer.require_auth();
+
+        let mut hospital = Self::load_hospital(&env, &wallet)?;
+        if hospital.credential.revoked_at.is_some() {
+            return Err(ContractError::CredentialRevoked);
+        }
+        Self::validate_credential_expiry(&env, expires_at)?;
+
+        hospital.credential = CredentialAnchor {
+            credential_hash,
+            issuer,
+            attestation_hash,
+            expires_at,
+            revocation_reference,
+            revoked_at: None,
+        };
+        let key = DataKey::Hospital(wallet.clone());
+        env.storage().persistent().set(&key, &hospital);
+        ttl_config::extend_critical_ttl(&env, &key);
+
+        env.events()
+            .publish((symbol_short!("ren_hosp"), wallet), expires_at);
+        Ok(())
+    }
+
+    /// Admin-only: lift a credential revocation. The credential's expiry is
+    /// unchanged, so an expired credential must still be renewed afterwards.
+    pub fn reinstate_hospital(
+        env: Env,
+        admin: Address,
+        wallet: Address,
+    ) -> Result<(), ContractError> {
+        ttl_config::extend_instance_ttl(&env);
+        Self::require_named_admin(&env, &admin)?;
+
+        let mut hospital = Self::load_hospital(&env, &wallet)?;
+        hospital.credential.revoked_at = None;
+        let key = DataKey::Hospital(wallet.clone());
+        env.storage().persistent().set(&key, &hospital);
+        ttl_config::extend_critical_ttl(&env, &key);
+
+        env.events().publish(
+            (symbol_short!("rein_hosp"), wallet, admin),
+            symbol_short!("success"),
+        );
+        Ok(())
+    }
+
     pub fn get_hospital(env: Env, wallet: Address) -> Result<HospitalData, ContractError> {
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
         Self::load_hospital(&env, &wallet)
     }
 
@@ -476,8 +572,6 @@ impl HospitalRegistry {
         config: HospitalConfig,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
 
         if config.departments.len() > MAX_DEPARTMENTS {
@@ -572,7 +666,6 @@ impl HospitalRegistry {
     }
 
     pub fn get_hospital_config(env: Env, wallet: Address) -> Result<HospitalConfig, ContractError> {
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
         let config_key = DataKey::HospitalConfig(wallet);
         let config = env
             .storage()
@@ -590,8 +683,6 @@ impl HospitalRegistry {
         departments: Vec<Department>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if departments.is_empty() && !config.departments.is_empty() {
@@ -617,8 +708,6 @@ impl HospitalRegistry {
         locations: Vec<Location>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if locations.is_empty() && !config.locations.is_empty() {
@@ -644,8 +733,6 @@ impl HospitalRegistry {
         equipment: Vec<EquipmentResource>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if equipment.is_empty() && !config.equipment.is_empty() {
@@ -671,8 +758,6 @@ impl HospitalRegistry {
         policies: Vec<PolicyProcedure>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if policies.is_empty() && !config.policies.is_empty() {
@@ -698,8 +783,6 @@ impl HospitalRegistry {
         alerts: Vec<AlertSetting>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if alerts.is_empty() && !config.alerts.is_empty() {
@@ -725,8 +808,6 @@ impl HospitalRegistry {
         insurance_providers: Vec<InsuranceProviderConfig>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if insurance_providers.is_empty() && !config.insurance_providers.is_empty() {
@@ -752,8 +833,6 @@ impl HospitalRegistry {
         billing: BillingConfig,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         let old_hash = audit_hash(&env, &config.billing);
@@ -773,8 +852,6 @@ impl HospitalRegistry {
         protocols: Vec<EmergencyProtocol>,
     ) -> Result<(), ContractError> {
         ttl_config::extend_instance_ttl(&env);
-        validate_nonzero_address(&wallet).map_err(|_| ContractError::InvalidAddress)?;
-        validate_nonzero_address(&caller).map_err(|_| ContractError::InvalidAddress)?;
         Self::assert_config_auth(&env, &caller, &wallet)?;
         let mut config = Self::get_hospital_config(env.clone(), wallet.clone())?;
         if protocols.is_empty() && !config.emergency_protocols.is_empty() {

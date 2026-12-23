@@ -68,6 +68,8 @@ pub enum AppointmentStatus {
     Scheduled,
     Canceled,
     Completed,
+    /// The appointment time passed and the patient did not attend.
+    NoShow,
 }
 
 #[contracttype]
@@ -98,7 +100,10 @@ pub enum Error {
     AppointmentNotFound = 4,
     InvalidAppointmentStatus = 5,
     UnauthorizedAppointmentAction = 6,
-    /// datetime must be strictly in the future for new appointments
+    /// datetime must be strictly in the future and within
+    /// `MAX_SCHEDULE_WINDOW_SECS` for new or rescheduled appointments, and
+    /// must have been reached before an appointment is completed or marked
+    /// as a no-show.
     InvalidDatetime = 7,
 }
 
@@ -111,9 +116,29 @@ pub struct AppointmentCreated {
     pub doctor: Address,
 }
 
-/// Versioned event: an appointment was cancelled by the patient.
+/// Versioned event: an appointment was cancelled by the patient or the doctor.
 #[contractevent]
 pub struct AppointmentCancelled {
+    pub version: u32,
+    pub appointment_id: u64,
+    /// The party (patient or doctor) that cancelled the appointment.
+    pub cancelled_by: Address,
+}
+
+/// Versioned event: an appointment was moved to a new datetime.
+#[contractevent]
+pub struct AppointmentRescheduled {
+    pub version: u32,
+    pub appointment_id: u64,
+    /// The party (patient or doctor) that rescheduled the appointment.
+    pub rescheduled_by: Address,
+    pub old_datetime: u64,
+    pub new_datetime: u64,
+}
+
+/// Versioned event: the doctor recorded that the patient did not attend.
+#[contractevent]
+pub struct AppointmentNoShow {
     pub version: u32,
     pub appointment_id: u64,
 }
@@ -268,17 +293,41 @@ impl HealthcareRegistry {
 #[contract]
 pub struct AppointmentScheduling;
 
+impl AppointmentScheduling {
+    /// `datetime` must be strictly in the future and no more than
+    /// `MAX_SCHEDULE_WINDOW_SECS` ahead of the current ledger time.
+    fn validate_schedule_datetime(env: &Env, datetime: u64) -> Result<(), Error> {
+        let current_time = env.ledger().timestamp();
+        if datetime <= current_time
+            || datetime - current_time > temporal::MAX_SCHEDULE_WINDOW_SECS
+        {
+            return Err(Error::InvalidDatetime);
+        }
+        Ok(())
+    }
+
+    fn load_appointment(env: &Env, appointment_id: u64) -> Result<Appointment, Error> {
+        env.storage()
+            .persistent()
+            .get(&AppointmentKey::Appointment(appointment_id))
+            .ok_or(Error::AppointmentNotFound)
+    }
+
+    fn store_appointment(env: &Env, appointment: &Appointment) {
+        env.storage()
+            .persistent()
+            .set(&AppointmentKey::Appointment(appointment.id), appointment);
+    }
+}
+
 #[contractimpl]
 impl AppointmentScheduling {
     pub fn create_appointment(env: Env, patient: Address, doctor: Address, datetime: u64) -> Result<u64, Error> {
         ttl_config::extend_instance_ttl(&env);
         patient.require_auth();
 
-        // Validate datetime is in the future
-        let current_time = env.ledger().timestamp();
-        if datetime <= current_time {
-            return Err(Error::InvalidDatetime);
-        }
+        // Validate datetime is in the future and within the scheduling window
+        Self::validate_schedule_datetime(&env, datetime)?;
 
         // Get next appointment ID
         let counter_key = AppointmentKey::AppointmentCounter;
@@ -340,23 +389,20 @@ impl AppointmentScheduling {
         Ok(appointment_id)
     }
 
+    /// Cancel a scheduled appointment. Either the patient or the doctor may
+    /// cancel; the event records which of them did.
     pub fn cancel_appointment(
         env: Env,
-        patient: Address,
+        caller: Address,
         appointment_id: u64,
     ) -> Result<(), Error> {
         ttl_config::extend_instance_ttl(&env);
-        patient.require_auth();
+        caller.require_auth();
 
-        let appointment_key = AppointmentKey::Appointment(appointment_id);
-        let mut appointment: Appointment = env
-            .storage()
-            .persistent()
-            .get(&appointment_key)
-            .ok_or(Error::AppointmentNotFound)?;
+        let mut appointment = Self::load_appointment(&env, appointment_id)?;
 
-        // Only patient can cancel, and only if appointment is scheduled
-        if appointment.patient != patient {
+        // Only the patient or the doctor can cancel, and only if scheduled
+        if appointment.patient != caller && appointment.doctor != caller {
             return Err(Error::UnauthorizedAppointmentAction);
         }
 
@@ -365,19 +411,59 @@ impl AppointmentScheduling {
         }
 
         appointment.status = AppointmentStatus::Canceled;
-        env.storage()
-            .persistent()
-            .set(&appointment_key, &appointment);
+        Self::store_appointment(&env, &appointment);
 
         // Emit versioned event
         AppointmentCancelled {
             version: EVENT_VERSION,
             appointment_id,
+            cancelled_by: caller,
         }
         .publish(&env);
         Ok(())
     }
 
+    /// Move a scheduled appointment to `new_datetime`. Either the patient or
+    /// the doctor may reschedule; `new_datetime` is validated like a new
+    /// appointment.
+    pub fn reschedule_appointment(
+        env: Env,
+        caller: Address,
+        appointment_id: u64,
+        new_datetime: u64,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        caller.require_auth();
+
+        let mut appointment = Self::load_appointment(&env, appointment_id)?;
+
+        if appointment.patient != caller && appointment.doctor != caller {
+            return Err(Error::UnauthorizedAppointmentAction);
+        }
+
+        if !matches!(appointment.status, AppointmentStatus::Scheduled) {
+            return Err(Error::InvalidAppointmentStatus);
+        }
+
+        Self::validate_schedule_datetime(&env, new_datetime)?;
+
+        let old_datetime = appointment.datetime;
+        appointment.datetime = new_datetime;
+        Self::store_appointment(&env, &appointment);
+
+        AppointmentRescheduled {
+            version: EVENT_VERSION,
+            appointment_id,
+            rescheduled_by: caller,
+            old_datetime,
+            new_datetime,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Mark a scheduled appointment as completed. Only the doctor may do so,
+    /// and not before the appointment's `datetime`.
     pub fn complete_appointment(
         env: Env,
         doctor: Address,
@@ -386,12 +472,7 @@ impl AppointmentScheduling {
         ttl_config::extend_instance_ttl(&env);
         doctor.require_auth();
 
-        let appointment_key = AppointmentKey::Appointment(appointment_id);
-        let mut appointment: Appointment = env
-            .storage()
-            .persistent()
-            .get(&appointment_key)
-            .ok_or(Error::AppointmentNotFound)?;
+        let mut appointment = Self::load_appointment(&env, appointment_id)?;
 
         // Only doctor can complete, and only if appointment is scheduled
         if appointment.doctor != doctor {
@@ -402,13 +483,51 @@ impl AppointmentScheduling {
             return Err(Error::InvalidAppointmentStatus);
         }
 
+        // A visit cannot be completed before it takes place
+        if env.ledger().timestamp() < appointment.datetime {
+            return Err(Error::InvalidDatetime);
+        }
+
         appointment.status = AppointmentStatus::Completed;
-        env.storage()
-            .persistent()
-            .set(&appointment_key, &appointment);
+        Self::store_appointment(&env, &appointment);
 
         // Emit versioned event
         AppointmentCompleted {
+            version: EVENT_VERSION,
+            appointment_id,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Record that the patient did not attend. Only the doctor may do so, and
+    /// not before the appointment's `datetime`.
+    pub fn mark_no_show(
+        env: Env,
+        doctor: Address,
+        appointment_id: u64,
+    ) -> Result<(), Error> {
+        ttl_config::extend_instance_ttl(&env);
+        doctor.require_auth();
+
+        let mut appointment = Self::load_appointment(&env, appointment_id)?;
+
+        if appointment.doctor != doctor {
+            return Err(Error::UnauthorizedAppointmentAction);
+        }
+
+        if !matches!(appointment.status, AppointmentStatus::Scheduled) {
+            return Err(Error::InvalidAppointmentStatus);
+        }
+
+        if env.ledger().timestamp() < appointment.datetime {
+            return Err(Error::InvalidDatetime);
+        }
+
+        appointment.status = AppointmentStatus::NoShow;
+        Self::store_appointment(&env, &appointment);
+
+        AppointmentNoShow {
             version: EVENT_VERSION,
             appointment_id,
         }
