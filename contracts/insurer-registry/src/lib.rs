@@ -121,6 +121,7 @@ impl InsurerRegistry {
         let key = DataKey::TrustedIssuer(issuer.clone());
         if trusted {
             env.storage().persistent().set(&key, &true);
+            ttl_config::extend_critical_ttl(&env, &key);
         } else {
             env.storage().persistent().remove(&key);
         }
@@ -182,10 +183,12 @@ impl InsurerRegistry {
         };
 
         env.storage().persistent().set(&key, &insurer);
-        env.storage().persistent().set(
-            &DataKey::ClaimsReviewers(wallet.clone()),
-            &Vec::<Address>::new(&env),
-        );
+        ttl_config::extend_critical_ttl(&env, &key);
+        let reviewers_key = DataKey::ClaimsReviewers(wallet.clone());
+        env.storage()
+            .persistent()
+            .set(&reviewers_key, &Vec::<Address>::new(&env));
+        ttl_config::extend_critical_ttl(&env, &reviewers_key);
 
         env.events()
             .publish((symbol_short!("reg_ins"), wallet), symbol_short!("success"));
@@ -231,6 +234,7 @@ impl InsurerRegistry {
             revoked_by: None,
         };
         env.storage().persistent().set(&key, &insurer);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events()
             .publish((Symbol::new(&env, "cred_renew"), wallet), expires_at);
@@ -254,6 +258,7 @@ impl InsurerRegistry {
         insurer.credential.revocation_reason = None;
         insurer.credential.revoked_by = None;
         env.storage().persistent().set(&key, &insurer);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events()
             .publish((symbol_short!("cred_rein"), wallet, admin), ());
@@ -274,10 +279,12 @@ impl InsurerRegistry {
     }
 
     fn require_trusted_issuer(env: &Env, issuer: &Address) -> Result<(), Error> {
+        let key = DataKey::TrustedIssuer(issuer.clone());
+        ttl_config::extend_critical_ttl_if_exists(env, &key);
         let trusted: bool = env
             .storage()
             .persistent()
-            .get(&DataKey::TrustedIssuer(issuer.clone()))
+            .get(&key)
             .unwrap_or(false);
         if !trusted {
             return Err(Error::NotAuthorized);
@@ -316,6 +323,7 @@ impl InsurerRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::Insurer(wallet.clone()), &insurer);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Insurer(wallet.clone()));
 
         env.events()
             .publish((symbol_short!("upd_ins"), wallet), symbol_short!("success"));
@@ -349,6 +357,7 @@ impl InsurerRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::Insurer(wallet.clone()), &insurer);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Insurer(wallet.clone()));
 
         env.events().publish(
             (symbol_short!("upd_cntct"), wallet),
@@ -384,6 +393,7 @@ impl InsurerRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::Insurer(wallet.clone()), &insurer);
+        ttl_config::extend_critical_ttl(&env, &DataKey::Insurer(wallet.clone()));
 
         env.events()
             .publish((symbol_short!("upd_cov"), wallet), symbol_short!("success"));
@@ -410,6 +420,8 @@ impl InsurerRegistry {
     /// is still trusted. Removing issuer trust deactivates every insurer it registered.
     pub fn is_insurer_active(env: Env, wallet: Address) -> bool {
         let now = env.ledger().timestamp();
+        let key = DataKey::Insurer(wallet.clone());
+        ttl_config::extend_critical_ttl_if_exists(&env, &key);
         if let Ok(insurer) = Self::get_insurer(env.clone(), wallet) {
             insurer.credential.revoked_at.is_none()
                 && insurer.credential.expires_at > now
@@ -438,9 +450,9 @@ impl InsurerRegistry {
 
         Self::assert_credential_valid(&env, &insurer)?;
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::CoveragePlans(insurer_wallet), &plans);
+        let plans_key = DataKey::CoveragePlans(insurer_wallet);
+        env.storage().persistent().set(&plans_key, &plans);
+        ttl_config::extend_critical_ttl(&env, &plans_key);
         Ok(())
     }
 
@@ -530,7 +542,9 @@ impl InsurerRegistry {
 
         plans.push_back(plan);
         env.storage().persistent().set(&plans_key, &plans);
+        ttl_config::extend_critical_ttl(&env, &plans_key);
         env.storage().persistent().set(&counter_key, &next_id);
+        ttl_config::extend_critical_ttl(&env, &counter_key);
 
         env.events()
             .publish((symbol_short!("add_plan"), wallet), next_id);
@@ -543,6 +557,7 @@ impl InsurerRegistry {
     /// * `wallet` - The wallet address of the insurance company
     pub fn get_coverage_plans(env: Env, wallet: Address) -> Vec<CoveragePlan> {
         let plans_key = DataKey::CoveragePlans(wallet);
+        ttl_config::extend_critical_ttl_if_exists(&env, &plans_key);
         env.storage()
             .persistent()
             .get(&plans_key)
@@ -593,6 +608,7 @@ impl InsurerRegistry {
 
         reviewers.push_back(reviewer_wallet.clone());
         env.storage().persistent().set(&reviewers_key, &reviewers);
+        ttl_config::extend_critical_ttl(&env, &reviewers_key);
 
         env.events().publish(
             (symbol_short!("add_rev"), insurer_wallet, reviewer_wallet),
@@ -664,6 +680,7 @@ impl InsurerRegistry {
             updated.push_back(validated.get(i).unwrap());
         }
         env.storage().persistent().set(&reviewers_key, &updated);
+        ttl_config::extend_critical_ttl(&env, &reviewers_key);
 
         env.events().publish(
             (symbol_short!("batch_rev"), insurer_wallet),
@@ -721,6 +738,7 @@ impl InsurerRegistry {
         env.storage()
             .persistent()
             .set(&reviewers_key, &new_reviewers);
+        ttl_config::extend_critical_ttl(&env, &reviewers_key);
 
         env.events().publish(
             (symbol_short!("rm_rev"), insurer_wallet, reviewer_wallet),
@@ -760,6 +778,7 @@ impl InsurerRegistry {
         insurer.credential.revocation_reason = Some(reason.clone());
         insurer.credential.revoked_by = Some(admin.clone());
         env.storage().persistent().set(&key, &insurer);
+        ttl_config::extend_critical_ttl(&env, &key);
 
         env.events().publish(
             (symbol_short!("cred_rev"), wallet, admin),
@@ -770,6 +789,7 @@ impl InsurerRegistry {
 
     pub fn get_claims_reviewers(env: Env, insurer_wallet: Address) -> Vec<Address> {
         let reviewers_key = DataKey::ClaimsReviewers(insurer_wallet);
+        ttl_config::extend_critical_ttl_if_exists(&env, &reviewers_key);
         env.storage()
             .persistent()
             .get(&reviewers_key)
@@ -782,6 +802,7 @@ impl InsurerRegistry {
         reviewer_wallet: Address,
     ) -> bool {
         let reviewers_key = DataKey::ClaimsReviewers(insurer_wallet);
+        ttl_config::extend_critical_ttl_if_exists(&env, &reviewers_key);
         let reviewers: Vec<Address> = match env.storage().persistent().get(&reviewers_key) {
             Some(r) => r,
             None => return false,

@@ -2986,11 +2986,11 @@ fn test_single_use_link_works_once() {
 
     let token = client.create_share_link(&patient, &0u64, &1u32, &2000u64);
 
-    // First use succeeds
-    let record = client.use_share_link(&token);
+    // First use succeeds — link is removed when uses reach zero.
+    let record = client.use_share_link(&token).unwrap();
     assert_eq!(record.record_type, Symbol::new(&env, "LAB"));
 
-    // Second use fails — token exhausted
+    // Second use fails — link was removed after exhaustion.
     let result = client.try_use_share_link(&token);
     assert!(matches!(result, Err(Ok(ContractError::InvalidToken))));
 }
@@ -3005,13 +3005,13 @@ fn test_multi_use_link_decrements_and_exhausts() {
 
     let token = client.create_share_link(&patient, &0u64, &3u32, &9000u64);
 
-    // Three successful uses
+    // Three successful uses — link is removed when uses reach zero.
     for _ in 0..3 {
-        let record = client.use_share_link(&token);
+        let record = client.use_share_link(&token).unwrap();
         assert_eq!(record.record_type, Symbol::new(&env, "LAB"));
     }
 
-    // Fourth use fails
+    // Fourth use fails — link was removed after exhaustion.
     let result = client.try_use_share_link(&token);
     assert!(matches!(result, Err(Ok(ContractError::InvalidToken))));
 }
@@ -3031,7 +3031,8 @@ fn test_expired_token_returns_invalid_token() {
     env.ledger().set_timestamp(1501);
 
     let result = client.try_use_share_link(&token);
-    assert!(matches!(result, Err(Ok(ContractError::InvalidToken))));
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap(), None);
 }
 
 #[test]
@@ -3099,14 +3100,20 @@ fn test_two_links_for_same_record_are_independent() {
     // Tokens must differ (different nonces)
     assert_ne!(token_a, token_b);
 
-    // Exhaust token_a
-    client.use_share_link(&token_a);
-    assert!(client.try_use_share_link(&token_a).is_err());
+    // Exhaust token_a — link removed when uses reach zero.
+    client.use_share_link(&token_a).unwrap();
+    assert!(matches!(
+        client.try_use_share_link(&token_a),
+        Err(Ok(ContractError::InvalidToken))
+    ));
 
     // token_b still has 2 uses
-    client.use_share_link(&token_b);
-    client.use_share_link(&token_b);
-    assert!(client.try_use_share_link(&token_b).is_err());
+    client.use_share_link(&token_b).unwrap();
+    client.use_share_link(&token_b).unwrap();
+    assert!(matches!(
+        client.try_use_share_link(&token_b),
+        Err(Ok(ContractError::InvalidToken))
+    ));
 }
 
 #[test]
@@ -3187,11 +3194,11 @@ fn test_concurrent_single_use_link_only_one_succeeds() {
     let token = client.create_share_link(&patient, &0u64, &1u32, &2000u64);
 
     // First redemption — represents the winning transaction in the race.
-    let record = client.use_share_link(&token);
+    let record = client.use_share_link(&token).unwrap();
     assert_eq!(record.record_type, Symbol::new(&env, "LAB"));
 
     // Second redemption — represents the losing transaction; the token was
-    // removed atomically after the first use so this must fail.
+    // removed after the first use so this must fail.
     let result = client.try_use_share_link(&token);
     assert!(
         matches!(result, Err(Ok(ContractError::InvalidToken))),
@@ -3212,13 +3219,13 @@ fn test_concurrent_two_use_link_third_call_fails() {
     let token = client.create_share_link(&patient, &0u64, &2u32, &5000u64);
 
     // First and second callers both succeed.
-    let record1 = client.use_share_link(&token);
+    let record1 = client.use_share_link(&token).unwrap();
     assert_eq!(record1.record_type, Symbol::new(&env, "LAB"));
 
-    let record2 = client.use_share_link(&token);
+    let record2 = client.use_share_link(&token).unwrap();
     assert_eq!(record2.record_type, Symbol::new(&env, "LAB"));
 
-    // Third caller loses — link is exhausted.
+    // Third caller loses — link is exhausted and removed.
     let result = client.try_use_share_link(&token);
     assert!(
         matches!(result, Err(Ok(ContractError::InvalidToken))),
@@ -4992,4 +4999,114 @@ fn test_merkle_odd_nodes_promoted_without_collision() {
     let root4 = merkle::compute_merkle_root(&env, &four_leaves_dup);
 
     assert_ne!(root3, root4, "[a,b,c] and [a,b,c,c] must have distinct roots");
+}
+
+// ── #1214: validate_export_ticket must verify the stored ticket record ───────
+
+fn setup_for_export_ticket(
+    env: &Env,
+) -> (MedicalRegistryClient<'_>, Address, Address, Address) {
+    let contract_id = env.register(MedicalRegistry, ());
+    let client = MedicalRegistryClient::new(env, &contract_id);
+    let admin = Address::generate(env);
+    let treasury = Address::generate(env);
+    let fee_token = Address::generate(env);
+    let patient = Address::generate(env);
+    let requester = Address::generate(env);
+
+    env.mock_all_auths();
+    client.initialize(&admin, &treasury, &fee_token);
+    client.register_patient(
+        &patient,
+        &String::from_str(env, "Export Patient"),
+        &631152000u64,
+        &encrypted_ref(env, 1),
+        &policy(env),
+    );
+
+    (client, admin, patient, requester)
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_forged_ticket() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let forged = ExportTicket {
+        nonce: String::from_str(&env, "never-issued-nonce"),
+        patient: patient.clone(),
+        requester: requester.clone(),
+        issued_at: env.ledger().timestamp(),
+        expires_at: env.ledger().timestamp() + 1_000,
+    };
+
+    assert!(!client.validate_export_ticket(&forged));
+}
+
+#[test]
+fn test_validate_export_ticket_accepts_issued_ticket_once() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    assert!(client.validate_export_ticket(&ticket));
+    // Replay of the same ticket must be rejected.
+    assert!(!client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_expired_ticket() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    env.ledger().set_timestamp(ticket.expires_at + 1);
+
+    assert!(!client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_mutated_patient() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+    let other_patient = Address::generate(&env);
+
+    let mut mutated = ticket.clone();
+    mutated.patient = other_patient;
+
+    assert!(!client.validate_export_ticket(&mutated));
+    // The original ticket must still be usable after a failed mutation attempt.
+    assert!(client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_mutated_issued_at() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    let mut mutated = ticket.clone();
+    mutated.issued_at = ticket.issued_at + 1;
+
+    assert!(!client.validate_export_ticket(&mutated));
+    assert!(client.validate_export_ticket(&ticket));
+}
+
+#[test]
+fn test_validate_export_ticket_rejects_mutated_expires_at() {
+    let env = Env::default();
+    let (client, _admin, patient, requester) = setup_for_export_ticket(&env);
+
+    let ticket = client.request_data_export(&patient, &requester);
+
+    let mut mutated = ticket.clone();
+    mutated.expires_at = ticket.expires_at + 1;
+
+    assert!(!client.validate_export_ticket(&mutated));
+    assert!(client.validate_export_ticket(&ticket));
 }
