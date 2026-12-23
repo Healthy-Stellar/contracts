@@ -94,6 +94,14 @@ pub struct VirtualVisit {
     pub recording_consent: Option<bool>,
 }
 
+impl VirtualVisit {
+    /// Returns true when the patient has attested their location and a
+    /// session may be started (subject to licensure checks).
+    pub fn is_location_confirmed(&self) -> bool {
+        self.location_confirmed
+    }
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EligibilityResult {

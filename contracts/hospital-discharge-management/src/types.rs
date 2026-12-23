@@ -17,6 +17,7 @@ pub enum Error {
     TooManyAppointments = 11,
     NotCareTeam = 12,
     InvalidOverride = 13,
+    InvalidInput = 14,
 }
 
 #[contracttype]
